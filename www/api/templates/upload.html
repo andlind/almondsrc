@@ -1,5 +1,8 @@
-<html>
+<!DOCTYPE html>
+<html lang="en">
 	<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta charset="utf-8">
 		<title>Almond admin</title>
 		<style>
 			body {font-family: Arial, Helvetica, sans-serif;}
@@ -119,8 +122,10 @@
   				}
 			}
 		</style>
-	</head>
+	{% include '_almond_ui.html' %}
+</head>
 <body>
+{% include '_almond_toolbar.html' %}
 <table style="border:none; margin-left:auto;margin-right:auto;">
 <tr>
 <td><a href="/almond/admin"><button style="width:auto;">Home</button></a></td>
@@ -142,9 +147,9 @@
     			</div>
     			<div class="container">
 				<label for="uname"><b>username</b></label>
-				<input type="text" placeholder="{{ username }}" name="username"" required>
+				<input type="text" placeholder="{{ username }}" name="username" required>
 				<label for="psw"><b>password</b></label>
-				<input type="password" placeholder="{{ passwd }}" name="password" required>
+				<input type="password" placeholder="Enter a new password" name="password" required>
 				<label for="roles"><b>roles (comma-separated)</b></label>
 				<input type="text" placeholder="admin,operator" name="roles" value="{{ roles }}">
       				<button type="submit">Update</button>
@@ -168,7 +173,7 @@
 		</script>
 		<p align="center"><img src="{{ user_image}}" alt="Logo Image"></p>
 		<p align="center"> {{ info }} </p>
-		<p align="center"><a href="/almond/admin?page=plugins"><input type="button" value="Go back"</a></p>
+		<p align="center"><a href="/almond/admin?page=plugins"><input type="button" value="Go back"></a></p>
 	</body>
 </html>
 

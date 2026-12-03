@@ -1,141 +1,227 @@
-#define _POSIX_C_SOURCE 200112L  /* Enable POSIX features */
-#define _GNU_SOURCE         /* Enable GNU extensions */
+#define _GNU_SOURCE
 
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <pthread.h>
 #include <time.h>
+#include <unistd.h>
+
 #include "logger.h"
 #include "main.h"
 
-//static FILE* fptr = NULL;
+#define DEFAULT_LOG_DIR "/var/log/almond"
+
 static pthread_mutex_t log_mutex = PTHREAD_MUTEX_INITIALIZER;
-static int dockerLog = 0;
+static FILE *log_stream;
+static char *log_path;
+static bool log_to_stdout;
+static bool logger_closed;
 
-void makeTimestamp(char *buffer, size_t size) {
-    time_t t = time(NULL);
-    struct tm tm_data;
-    localtime_r(&t, &tm_data);  // Thread-safe variant
-    snprintf(buffer, size, "%d-%02d-%02d %02d:%02d:%02d",
-             tm_data.tm_year + 1900,
-             tm_data.tm_mon  + 1,
-             tm_data.tm_mday,
-             tm_data.tm_hour,
-             tm_data.tm_min,
-             tm_data.tm_sec);
+static void log_io_error(const char *operation, const char *path, int error)
+{
+    fprintf(stderr, "Almond logger: %s %s: %s\n", operation,
+            path ? path : "log stream", strerror(error));
 }
 
-const char* levelString(LogLevel level) {
+void makeTimestamp(char *buffer, size_t size)
+{
+    if (!size)
+        return;
+    time_t now = time(NULL);
+    struct tm local;
+    if (!localtime_r(&now, &local) ||
+        strftime(buffer, size, "%Y-%m-%d %H:%M:%S", &local) == 0)
+        snprintf(buffer, size, "unknown time");
+}
+
+const char *levelString(LogLevel level)
+{
     switch (level) {
-        case LOG_INFO:    return "[INFO]\t";
+        case LOG_INFO: return "[INFO]\t";
         case LOG_WARNING: return "[WARNING]\t";
-        case LOG_ERROR:   return "[ERROR]\t";
-        default:          return "[DEBUG]\t";
+        case LOG_ERROR: return "[ERROR]\t";
+        default: return "[DEBUG]\t";
     }
 }
 
-void initLogger() {
-        char ch = '/';
-        
-        /*if (!logfile) {
-		fprintf(stderr, "logfile is NULL in initLogger.\n");
-    		return;
-	}
-	if (!logDir) {
-    		fprintf(stderr, "logDir is NULL in initLogger.\n");
-    		return;
-	}*/
-        if (!logfile || !logDir || shutdown_phase >= 2) {
-        	return;
-    	}		
-        snprintf(logfile, logfile_size, "%s%c%s", logDir, ch, "almond.log");
-        pthread_mutex_lock(&log_mutex);
-        fptr = fopen(logfile, "a");
-        if (fptr == NULL) {
-                printf("Could not open '%s'\n", logfile);
-                perror("Error opening logfile");
-                exit(EXIT_FAILURE);
-        }
-        is_file_open = 1;
-        pthread_cond_broadcast(&file_opened);
-        pthread_mutex_unlock(&log_mutex);
-        //writeLog("Logger is initiated.", 0, 0);
-}
-
-void cleanupLogger(void) {
-    if (fptr) {
-        fclose(fptr);
-        fptr = NULL;
+int openLog(const char *directory)
+{
+    char *path;
+    if (asprintf(&path, "%s/almond.log", directory && *directory ? directory : DEFAULT_LOG_DIR) < 0) {
+        log_io_error("prepare", NULL, ENOMEM);
+        return -1;
     }
-}
 
-void writeLog(const char *message, LogLevel level, int startup) {
-    if (!message || shutdown_phase >= 2)
-        return;
-
-    char timeStamp[TIMESTAMP_SIZE];
-    makeTimestamp(timeStamp, sizeof(timeStamp));
-
-    /* Both the formatting buffer and FILE* are shared among threads.
-     * Protect the entire operation, including startup log messages. */
     pthread_mutex_lock(&log_mutex);
-    if (shutdown_phase >= 2 || !logmessage) {
+    if (logger_closed) {
         pthread_mutex_unlock(&log_mutex);
-        return;
+        free(path);
+        return -1;
     }
 
-    int bytesWritten = snprintf(logmessage, logmessage_size, "%s | %s%s",
-                                timeStamp, levelString(level), message);
-    if (bytesWritten < 0 || (size_t)bytesWritten >= logmessage_size) {
+    FILE *next = fopen(path, "ae");
+    if (!next) {
+        int error = errno;
         pthread_mutex_unlock(&log_mutex);
-        fprintf(stderr, "Log message truncated or encoding error occurred.\n");
-        return;
+        log_io_error("open", path, error);
+        free(path);
+        return -1;
     }
 
-    if (startup < 1) {
-        int attempts = 0;
-        while (!is_file_open && !is_stopping && attempts < 3) {
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_sec += 2;
-            pthread_cond_timedwait(&file_opened, &log_mutex, &ts);
-            ++attempts;
+    if (log_stream && fclose(log_stream) != 0)
+        log_io_error("close", log_path, errno);
+    free(log_path);
+    log_stream = next;
+    log_path = path;
+    pthread_mutex_unlock(&log_mutex);
+    return 0;
+}
+
+void initLogger(void)
+{
+    openLog(logDir);
+}
+
+void setLogToStdout(bool enabled)
+{
+    pthread_mutex_lock(&log_mutex);
+    log_to_stdout = enabled;
+    pthread_mutex_unlock(&log_mutex);
+}
+
+void writeLog(const char *message, LogLevel level, int startup)
+{
+    (void)startup;
+    if (!message)
+        return;
+
+    char timestamp[32];
+    makeTimestamp(timestamp, sizeof timestamp);
+    const char *label = levelString(level);
+    pthread_mutex_lock(&log_mutex);
+    if (!logger_closed) {
+        if (log_stream && fprintf(log_stream, "%s | %s%s\n", timestamp, label, message) < 0)
+            log_io_error("write", log_path, errno);
+        if (log_to_stdout) {
+            if (fprintf(stdout, "%s | %s%s\n", timestamp, label, message) < 0 ||
+                fflush(stdout) == EOF)
+                log_io_error("write", "stdout", errno);
+        } else if (!log_stream) {
+            fprintf(stderr, "%s | %s%s\n", timestamp, label, message);
         }
-    }
-
-    if (fptr != NULL) {
-        fprintf(fptr, "%s\n", logmessage);
-        if (dockerLog)
-            printf("%s\n", logmessage);
-    } else if (!is_stopping) {
-        fprintf(stderr, "Log file is not open; skipping message.\n");
     }
     pthread_mutex_unlock(&log_mutex);
 }
 
-void flushLog() {
-        pthread_mutex_lock(&log_mutex);
-        if (fptr != NULL) {
-                fclose(fptr);
-                fptr = NULL;
-                //fflush(fptr);
-                is_file_open = 0;
-        }
-        pthread_mutex_unlock(&log_mutex);
-        initLogger();
+void flushLog(void)
+{
+    pthread_mutex_lock(&log_mutex);
+    if (log_stream && fflush(log_stream) == EOF)
+        log_io_error("flush", log_path, errno);
+    pthread_mutex_unlock(&log_mutex);
 }
 
-void closeLog() {
-        pthread_mutex_lock(&log_mutex);
-        if (fptr != NULL) {
-                fclose(fptr);
-                fptr = NULL;
-                is_file_open = 0;
-        }
-        pthread_mutex_unlock(&log_mutex);
+int statLog(struct stat *status)
+{
+    pthread_mutex_lock(&log_mutex);
+    int result = log_stream ? fstat(fileno(log_stream), status) : -1;
+    pthread_mutex_unlock(&log_mutex);
+    return result;
 }
 
-void destroy_log_mutex() {
-	pthread_mutex_destroy(&log_mutex);
+char *rotateLog(void)
+{
+    pthread_mutex_lock(&log_mutex);
+    char *previous = NULL;
+    int error = 0;
+    if (!log_stream)
+        goto done;
+    if (fflush(log_stream) == EOF) {
+        error = errno;
+        goto done;
+    }
+
+    struct stat stream_status, path_status;
+    if (fstat(fileno(log_stream), &stream_status) != 0 || lstat(log_path, &path_status) != 0) {
+        error = errno;
+        goto done;
+    }
+    if (!S_ISREG(path_status.st_mode) || stream_status.st_dev != path_status.st_dev ||
+        stream_status.st_ino != path_status.st_ino) {
+        error = EINVAL;
+        goto done;
+    }
+
+    char *archive;
+    if (asprintf(&archive, "%s.XXXXXX", log_path) < 0) {
+        error = ENOMEM;
+        goto done;
+    }
+    int fd = mkostemp(archive, O_CLOEXEC);
+    if (fd < 0) {
+        error = errno;
+        free(archive);
+        goto done;
+    }
+    close(fd);
+    if (rename(log_path, archive) != 0) {
+        error = errno;
+        unlink(archive);
+        free(archive);
+        goto done;
+    }
+
+    fd = open(log_path, O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_CLOEXEC,
+              stream_status.st_mode & 0777);
+    FILE *next = fd >= 0 ? fdopen(fd, "a") : NULL;
+    if (!next) {
+        error = errno;
+        if (fd >= 0) {
+            close(fd);
+            unlink(log_path);
+        }
+        if (rename(archive, log_path) != 0) {
+            log_io_error("restore", archive, errno);
+            free(log_path);
+            log_path = archive;
+        } else {
+            free(archive);
+        }
+        goto done;
+    }
+    if (fclose(log_stream) != 0)
+        log_io_error("close", archive, errno);
+    log_stream = next;
+    previous = archive;
+
+done:
+    if (error)
+        log_io_error("rotate", log_path, error);
+    pthread_mutex_unlock(&log_mutex);
+    return previous;
+}
+
+void closeLog(void)
+{
+    pthread_mutex_lock(&log_mutex);
+    logger_closed = true;
+    if (log_stream && fclose(log_stream) != 0)
+        log_io_error("close", log_path, errno);
+    log_stream = NULL;
+    free(log_path);
+    log_path = NULL;
+    pthread_mutex_unlock(&log_mutex);
+}
+
+void cleanupLogger(void)
+{
+    closeLog();
+}
+
+void destroy_log_mutex(void)
+{
+    /* Detached callers can still enter writeLog() during daemon shutdown. */
 }

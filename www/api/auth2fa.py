@@ -1,280 +1,444 @@
+"""Password-first TOTP login with shared, encrypted pending challenges."""
+import contextlib
+import fcntl
+import hmac
 import io
-import os
 import json
+import logging
+import os
+import re
+import secrets
+import socket
+import sqlite3
+import stat
+import tempfile
+import time
+
 import pyotp
 import qrcode
-import socket
-import stat
-import logging
-from api.login_handler import handle_local_login, create_session
+from cryptography.fernet import Fernet, InvalidToken
+from flask import (
+    Blueprint, abort, current_app, redirect, render_template,
+    request, send_file, session, url_for,
+)
 from werkzeug.security import check_password_hash
-from cryptography.fernet import Fernet
-from flask import Blueprint, render_template_string, request, redirect, url_for, session, send_file
-from flask import current_app, render_template
-from venv import logger
+from api.login_handler import SESSION_VERSION, create_session, handle_local_login
+from api.auth.security import require_same_origin
 
+logger = logging.getLogger(__name__)
 auth_blueprint = Blueprint('auth', __name__)
-
 logon_img = '/static/almond.png'
 admin_user_file = '/etc/almond/users.conf'
 auth_user_file = '/etc/almond/auth2fa.enc'
-is_container = 'false'
-logging_on = False
-user_secrets = {}
+CHALLENGE_TTL = 300
+MAX_ATTEMPTS = 5
 
-def parse_line(line):
-    line = line.strip()
 
-    # Skip empty lines or comments
-    if not line or line.startswith("#"):
-        return None, None
+def _enabled():
+    return str(current_app.config.get('AUTH_TYPE', '')).lower() == '2fa'
 
-    if "=" not in line:
-        return None, None
 
-    key, value = line.split("=", 1)
-    return key.strip(), value.strip()
+def _require_mode():
+    if not _enabled():
+        abort(403, description='Application two-factor authentication is disabled.')
+    secret = current_app.secret_key
+    if not secret or secret == 'BAD_SECRET_KEY' or len(secret) < 32:
+        abort(503, description='Configure a persistent, random HOWRU_SECRET_KEY of at least 32 characters.')
+    if str(current_app.config.get('AUTH2FA_P', 'false')).lower() not in ('true', '1', 'yes', 'on'):
+        abort(503, description='Enable api.persistent2fa=true for shared two-factor authentication.')
+    load_key()
 
-def init_logging():
-     logging.basicConfig(filename='/var/log/almond/howru.log', filemode='a', format='%(asctime)s | %(levelname)s: %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
-     logger = logging.getLogger()
-     logger.setLevel(logging.DEBUG)
-     logger_on = True
-
-def verify_password(username, password):
-    global admin_user_file, users
-    users = {}
-    if os.path.isfile(admin_user_file):
-        with open(admin_user_file, 'r') as f:
-            for line_num, line in enumerate(f, 1):
-                #print ("DEBUG: ", line.strip())
-                try:
-                    user_data = json.loads(line.strip())
-                    for user_key, hash_value in user_data.items():
-                        users[user_key] = hash_value
-                except json.JSONDecodeError as e:
-                    print(f"Warning: Invalid JSON format at line {line_num}: {str(e)}")
-                    continue
-    else:
-        users = {}
-    if username in users:
-        return check_password_hash(users.get(username), password)
-    return False
 
 def load_key():
-    key = os.getenv("HOWRU_FERNET_KEY")
-    if key is None:
-        #raise Exception("HOWRU_FERNET_KEY environment variable not set!")
-        key = Fernet.generate_key()
-        logger.info("Auth2fa: Generated new fernet key")
-        os.environ["HOWRU_FERNET_KEY"] = key.decode()
-        print(os.getenv("HOWRU_FERNET_KEY"))
-    return key.encode() if isinstance(key, str) else key
+    key = os.environ.get('HOWRU_FERNET_KEY')
+    if not key:
+        abort(503, description='Configure the same persistent HOWRU_FERNET_KEY for every worker.')
+    try:
+        encoded = key.encode('ascii')
+        Fernet(encoded)
+        return encoded
+    except (ValueError, UnicodeError):
+        abort(503, description='HOWRU_FERNET_KEY is not a valid Fernet key.')
 
-def encrypt_data(data: bytes, fernet: Fernet) -> bytes:
+
+def _cipher():
+    return Fernet(load_key())
+
+
+def encrypt_data(data, fernet):
     return fernet.encrypt(data)
 
-def decrypt_data(token: bytes, fernet: Fernet) -> bytes:
+
+def decrypt_data(token, fernet):
     return fernet.decrypt(token)
 
-def load_user_secret(username: str, filepath: str = "/etc/almond/auth2fa.enc") -> str:
-    key = load_key()
-    fernet = Fernet(key)
 
-    if not os.path.exists(filepath):
-        return None
+def _secret_path(filepath=None):
+    return filepath or current_app.config.get('AUTH2FA_SECRET_FILE', auth_user_file)
 
-    with open(filepath, "rb") as file:
-        encrypted_data = file.read()
-        if not encrypted_data:
-            return None
+
+def _read_secrets(path):
+    try:
+        with open(path, 'rb') as source:
+            encrypted = source.read()
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        logger.exception('Could not read the encrypted 2FA file.')
+        abort(503, description='Could not read the two-factor enrollment file.')
+    if not encrypted:
+        return {}
+    try:
+        records = json.loads(_cipher().decrypt(encrypted).decode('utf-8'))
+        if not isinstance(records, dict):
+            raise ValueError('Unexpected enrollment file structure')
+        if records.get('format') == 'howru-auth2fa-v2':
+            records = records.get('users')
+            if not isinstance(records, dict) or any(not isinstance(v, str) for v in records.values()):
+                raise ValueError('Unexpected enrollment file structure')
+            return records
+        # Existing files used a plain username -> secret mapping for local users.
+        if any(not isinstance(v, str) for v in records.values()):
+            raise ValueError('Unexpected enrollment file structure')
+        return {_principal({'username': name, 'provider': 'local'}): value
+                for name, value in records.items()}
+    except (InvalidToken, UnicodeError, ValueError, TypeError):
+        logger.error('Could not decrypt the 2FA file; leaving its contents unchanged.')
+        abort(503, description='Could not decrypt existing enrollments. Check HOWRU_FERNET_KEY; the file has not been overwritten.')
+
+
+def load_user_secret(username, filepath=None, *, provider='local'):
+    principal = _principal({'username': username, 'provider': provider})
+    return _read_secrets(_secret_path(filepath)).get(principal)
+
+
+def _secret_for(user):
+    return _read_secrets(_secret_path()).get(_principal(user))
+
+
+def save_user_secret(username, secret, filepath=None, *, provider='local', identity=None):
+    """Create an enrollment atomically; never replace an existing user's secret."""
+    principal = _principal(identity or {'username': username, 'provider': provider})
+    path = _secret_path(filepath)
+    directory = os.path.dirname(os.path.abspath(path))
+    try:
+        fd = os.open(path + '.lock', os.O_CREAT | os.O_RDWR, 0o600)
+        with os.fdopen(fd, 'a+b') as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            records = _read_secrets(path)
+            if principal in records:
+                return hmac.compare_digest(records[principal], secret)
+            records[principal] = secret
+            stored = {'format': 'howru-auth2fa-v2', 'users': records}
+            encrypted = _cipher().encrypt(json.dumps(stored).encode('utf-8'))
+            temporary = None
+            try:
+                fd, temporary = tempfile.mkstemp(prefix='.auth2fa-', dir=directory)
+                with os.fdopen(fd, 'wb') as target:
+                    target.write(encrypted)
+                    target.flush()
+                    os.fsync(target.fileno())
+                os.chmod(temporary, stat.S_IRUSR | stat.S_IWUSR)
+                os.replace(temporary, path)
+                temporary = None
+            finally:
+                if temporary:
+                    os.unlink(temporary)
+        return True
+    except OSError:
+        logger.exception('Could not save the encrypted 2FA enrollment.')
+        abort(503, description='Could not save the two-factor enrollment file.')
+
+
+@contextlib.contextmanager
+def _database():
+    path = current_app.config.get('AUTH2FA_STATE_FILE', '/etc/almond/auth2fa-state.sqlite3')
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(fd)
+        os.chmod(path, 0o600)
+        connection = sqlite3.connect(path, timeout=10)
+        connection.row_factory = sqlite3.Row
+        connection.executescript('''
+            CREATE TABLE IF NOT EXISTS challenges (
+                id TEXT PRIMARY KEY, payload BLOB NOT NULL,
+                expires REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS otp_usage (
+                principal TEXT PRIMARY KEY, last_counter INTEGER NOT NULL DEFAULT -1,
+                failures INTEGER NOT NULL DEFAULT 0, locked_until REAL NOT NULL DEFAULT 0
+            );
+        ''')
         try:
-            decrypted_data = decrypt_data(encrypted_data, fernet)
-            secrets = json.loads(decrypted_data.decode("utf-8"))
-        except Exception as e:
-            print("Error decrypting file:", e)
-            print("Possible causes: incorrect key, corrupted file, or bad encryption.")
-            print(os.getenv("HOWRU_FERNET_KEY"))
-            return None
-        
-    return secrets.get(username)
+            yield connection
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error):
+        logger.exception('Could not access the shared 2FA challenge store.')
+        abort(503, description='Could not access the shared two-factor login store.')
 
-def save_user_secret(username: str, secret: str, filepath: str = '/etc/almond/auth2fa.enc'):
-    global user_secrets
-    key = load_key()
-    fernet = Fernet(key)
-    if (os.path.exists(filepath)):
-        with open(filepath, "rb") as file:
-            encrypted_data = file.read()
-            if encrypted_data:
+
+def _principal(user):
+    provider = str(user.get('provider') or 'local').lower()
+    identity = [provider, user['username']]
+    if user.get('issuer') and user.get('subject'):
+        identity = [provider, user['issuer'], user['subject']]
+    return json.dumps(identity, ensure_ascii=True, separators=(',', ':'))
+
+
+def _payload(row):
+    try:
+        return json.loads(_cipher().decrypt(bytes(row['payload'])).decode('utf-8'))
+    except (InvalidToken, ValueError, UnicodeError):
+        abort(503, description='Could not read the pending two-factor login. Check the shared encryption key.')
+
+
+def begin_two_factor_login(user, tokens=None):
+    """Called only after the password/provider has verified the first factor."""
+    _require_mode()
+    if not isinstance(user, dict) or not user.get('username'):
+        abort(400, description='No verified user was supplied.')
+    challenge = secrets.token_urlsafe(32)
+    state = {'auth_version': SESSION_VERSION, 'user': user, 'tokens': tokens, 'setup_secret': None}
+    encrypted = _cipher().encrypt(json.dumps(state).encode('utf-8'))
+    with _database() as db:
+        db.execute('DELETE FROM challenges WHERE expires < ?', (time.time(),))
+        db.execute('INSERT INTO challenges (id,payload,expires) VALUES (?,?,?)',
+                   (challenge, encrypted, time.time() + CHALLENGE_TTL))
+    session.clear()
+    session['pending_2fa'] = challenge
+    session['2fa_csrf'] = secrets.token_urlsafe(32)
+    return False
+
+
+def _pending():
+    challenge = session.get('pending_2fa')
+    if not challenge:
+        return None
+    with _database() as db:
+        row = db.execute('SELECT * FROM challenges WHERE id=?', (challenge,)).fetchone()
+    if not row or row['expires'] <= time.time() or row['attempts'] >= MAX_ATTEMPTS:
+        session.clear()
+        return None
+    payload = _payload(row)
+    if payload.get('auth_version') != SESSION_VERSION:
+        session.clear()
+        return None
+    return row, payload
+
+
+def _need_pending(username=None):
+    _require_mode()
+    pending = _pending()
+    if not pending:
+        abort(403, description='Sign in with your password or identity provider before setting up or verifying 2FA.')
+    if username is not None and pending[1]['user']['username'] != username:
+        abort(403, description='You can only enroll your own signed-in account.')
+    return pending
+
+
+def _issuer():
+    return current_app.config.get('AUTH2FA_ISSUER') or 'howru-' + socket.gethostname()
+
+
+def _local_identity(username, password, path=None):
+    path = path or current_app.config.get('AUTH2FA_USERS_FILE', admin_user_file)
+    record = None
+    try:
+        with open(path, 'r') as source:
+            for line in source:
+                if not line.strip():
+                    continue
                 try:
-                    decrypted_data = decrypt_data(encrypted_data, fernet)
-                    user_secrets = json.loads(decrypted_data.decode("utf-8"))
-                except Exception as e:
-                    logger.warning("Warning: Could not decrypt the file. Starting fresh. Error: %s", e)
-    user_secrets[username] = secret
-    data_json = json.dumps(user_secrets)
-    encrypted = encrypt_data(data_json.encode("utf-8"), fernet)
-    with open(filepath, "wb") as file:
-        file.write(encrypted)
-    os.chmod(filepath, stat.S_IRUSR | stat.S_IWUSR)
-    logger.info("Auth2fa: Saved secret for user: {username}")
-        
+                    entries = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entries, dict) and username in entries:
+                    record = entries[username]
+    except OSError:
+        logger.exception('Could not read local user credentials.')
+        return None
+    if isinstance(record, str):
+        password_hash, roles = record, ['operator']  # Legacy hashes carry no explicit admin role.
+    elif isinstance(record, dict):
+        password_hash = record.get('password') or record.get('hash')
+        roles = record.get('roles') or []
+        if not isinstance(roles, list) or not all(isinstance(role, str) for role in roles):
+            return None
+    else:
+        return None
+    if not isinstance(password_hash, str):
+        return None
+    try:
+        valid = check_password_hash(password_hash, password)
+    except (ValueError, TypeError):
+        valid = False
+    return handle_local_login(username, roles) if valid else None
+
+
+def verify_password(username, password):
+    return _local_identity(username, password) is not None
+
+
 def generate_qr_code(data):
-    qr = qrcode.QRCode(
-        version=1,
-        error_correction=qrcode.constants.ERROR_CORRECT_H,  # High error correction
-        box_size=10,  # Increase box_size to create a larger image
-        border=4,
-    )
-    qr.add_data(data)
-    qr.make(fit=True)
-    img = qr.make_image(fill='black', back='white')
-    return img
+    return qrcode.make(data)
 
-@auth_blueprint.route('/almond/admin/enable_2fa/<username>')
-def enable_2fa(username):
-    global issuer
-    # Generate a new TOTP secret for the user
-    logger.info("Auth2fa: Generating a new TOTP secret for user '" + username + "'")
-    user_secret = pyotp.random_base32()
-    user_secrets[username] = user_secret
-    #print("User_secret:", user_secret)
-    #print("Debug - Secret key for {}: {}".format(username, user_secret))
 
-    # Create the provisioning URI for the authenticator app
-    totp = pyotp.TOTP(user_secret)
-    issuer = "howru-"
-    is_container = current_app.config['IS_CONTAINER']
-    if (is_container == 'true'):
-        config = {}
-        with open("/etc/almond/almond.conf", "r") as conf:
-            for line in conf:
-                key, value = parse_line(line)
-                config[key] = value
-        issuer = issuer + config.get('scheduler.hostName', socket.gethostname())
-    else:
-        issuer = issuer + socket.gethostname()
-    if current_app.config['AUTH2FA_P'] == 'true':
-        save_user_secret(username, user_secret, auth_user_file)
-        logger.info("Auth2fa: Saving user key to encrypted file.")
-    logger.info("Auth2fa: 2FA is enabled for user '" + username + "'. Auth2fa issuer is set to be '" + issuer + "'.")
-    provisioning_uri = totp.provisioning_uri(name=username, issuer_name=issuer)
+@auth_blueprint.after_request
+def _private_response(response):
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['Pragma'] = 'no-cache'
+    return response
 
-    # Render a simple HTML page with the QR code image embedded
-    a_auth_type = current_app.config['AUTH_TYPE']
-#    html = '''
-#        <h1>Enable Two-Factor Authentication for {{ username }}</h1>
-#        <p>Scan this QR code with your authenticator app:</p>
-#        <img src="{{ url_for('auth.qr_code', username=username, issuer=issuer) }}" alt="QR Code">
-#        <hr>
-#        <h2>Manual Entry</h2>
-#        <p>If you cannot scan the QR code, enter these details into your authenticator app:</p>
-#        <ul>
-#          <li><strong>Issuer:</strong> howru</li>
-#          <li><strong>Account Name:</strong> {{ username }}</li>
-#          <li><strong>Secret Key:</strong> {{ user_secret }}</li>
-#          <li><strong>Algorithm:</strong> SHA1</li>
-#          <li><strong>Digits:</strong> 6</li>
-#          <li><strong>Period:</strong> 30 seconds</li>
-#        </ul>
-#    '''
-    if (a_auth_type == "2fa"):
-        #return render_template_string(html, username=username, user_secret=user_secret)
-        logger.info("Auth2fa: Rendering template enablefa.html")
-        return render_template('enablefa.html', logon_image=logon_img, username=username, user_secret=user_secret, issuer=issuer)
-    else:
-        logger.warning("Auth2fa: Auth2fa is not enabled, yet someone tried to enable user '" + username + "'.")
-        return render_template("403_fa.html")    
-
-@auth_blueprint.route('/almond/admin/qr_code/<username>')
-def qr_code(username):
-    global issuer
-    a_auth_type = current_app.config['AUTH_TYPE']
-    if (a_auth_type != "2fa"):
-        logger.warning("Auth2fa: Auth2fa is not enabled, yet someone tried to look for qr_code for user '" + username + "'.")
-        return render_template("403_fa.html")
-    user_secret = user_secrets.get(username)
-    if not user_secret:
-        logger.warning("Auth2fa: Auth2fa qr_code for user '" + username + "' not found or not enabled.")
-        return "User not found or 2FA not enabled.", 404
-    
-    totp = pyotp.TOTP(user_secret)
-    provisioning_uri = totp.provisioning_uri(name=username, issuer_name=issuer)
-    #qr = qrcode.make(provisioning_uri)
-    qr = generate_qr_code(provisioning_uri)
-    
-    buf = io.BytesIO()
-    qr.save(buf, format='PNG')
-    buf.seek(0)
-    logger.info("Auth2fa: qr_code for user '" + username + "' has been generated.")
-    return send_file(buf, mimetype='image/png')
 
 @auth_blueprint.route('/almond/admin/login', methods=['GET', 'POST'])
 def login():
+    _require_mode()
+    from api.admin_page import oauth_redirect_configured
+    if oauth_redirect_configured():
+        return redirect(url_for('login'))
     if request.method == 'POST':
-        username = request.form.get("uname")
-        password = request.form.get("psw")
-       
-        #print("DEBUG username/password = %s %s" % (username, password))  
-        if verify_password(username, password):
-            session['username'] = username
-            # Redirect to 2FA verification step
-            logger.info("Auth2fa: redirecting '" + username + "' to verify_2fa")
-            return redirect(url_for('auth.verify_2fa'))
-        else:
-            logger.warning("Auth2fa: login failed for '" + username + "'") 
-            return "Invalid username or password", 401
-    logging.info("Rendering template login_fa.html")
+        require_same_origin()
+        session.clear()
+        username = (request.form.get('uname') or '').strip()
+        password = request.form.get('psw') or ''
+        user = _local_identity(username, password)
+        if user is None:
+            return 'Invalid username or password', 401
+        create_session(user)
+        return redirect(url_for('auth.verify_2fa'))
     return render_template('login_fa.html', logon_image=logon_img)
+
+
+@auth_blueprint.route('/almond/admin/enable_2fa/<username>')
+def enable_2fa(username):
+    row, state = _need_pending(username)
+    principal = _principal(state['user'])
+    if _secret_for(state['user']):
+        return 'Two-factor authentication is already enrolled. This URL cannot reset it.', 409
+    if not state.get('setup_secret'):
+        state['setup_secret'] = pyotp.random_base32()
+        encrypted = _cipher().encrypt(json.dumps(state).encode('utf-8'))
+        with _database() as db:
+            db.execute('BEGIN IMMEDIATE')
+            current = db.execute('SELECT * FROM challenges WHERE id=?', (row['id'],)).fetchone()
+            if not current or current['expires'] <= time.time():
+                abort(403, description='The pending login expired. Sign in again.')
+            # Reuse an already-created setup secret if another request won the race.
+            saved_state = _payload(current)
+            if saved_state.get('setup_secret'):
+                state = saved_state
+            else:
+                db.execute('UPDATE challenges SET payload=? WHERE id=?', (encrypted, row['id']))
+    return render_template(
+        '_two_factor_setup.html', username=username, issuer=_issuer(),
+        user_secret=state['setup_secret'], logon_image=logon_img,
+    )
+
+
+@auth_blueprint.route('/almond/admin/qr_code/<username>')
+def qr_code(username):
+    _, state = _need_pending(username)
+    if _secret_for(state['user']):
+        return 'Enrollment is already complete; the secret is not displayed again.', 409
+    secret = state.get('setup_secret')
+    if not secret:
+        return 'Start two-factor enrollment first.', 404
+    uri = pyotp.TOTP(secret).provisioning_uri(name=username, issuer_name=_issuer())
+    buf = io.BytesIO()
+    generate_qr_code(uri).save(buf, format='PNG')
+    buf.seek(0)
+    return send_file(buf, mimetype='image/png')
+
+
+def _matched_counter(secret, token):
+    if not re.fullmatch(r'[0-9]{6}', token):
+        return None
+    totp = pyotp.TOTP(secret)
+    counter = int(time.time()) // totp.interval
+    for offset in (0, -1, 1):
+        candidate = counter + offset
+        if candidate >= 0 and hmac.compare_digest(totp.at(candidate * totp.interval), token):
+            return candidate
+    return None
+
 
 @auth_blueprint.route('/verify_2fa', methods=['GET', 'POST'])
 def verify_2fa():
-    username = session.get('username')
-    if not username:
-        logger.info("Auth2fa: No user found in session. Rederecting to auth.login")
+    _require_mode()
+    pending = _pending()
+    if not pending:
         return redirect(url_for('auth.login'))
-
-    if request.method == 'POST':
-        token = request.form.get('token')
-        if current_app.config['AUTH2FA_P'] == 'false':
-            user_secret = user_secrets.get(username)
+    row, state = pending
+    user = state['user']
+    principal = _principal(user)
+    secret = _secret_for(user)
+    if request.method == 'GET':
+        if not secret and not state.get('setup_secret'):
+            return redirect(url_for('auth.enable_2fa', username=user['username']))
+        return render_template(
+            '_two_factor_verify.html', logon_image=logon_img,
+            username=user['username'], csrf_token=session.get('2fa_csrf', ''),
+        )
+    supplied_csrf = request.form.get('csrf_token') or ''
+    expected_csrf = session.get('2fa_csrf') or ''
+    if not supplied_csrf or not expected_csrf or not hmac.compare_digest(supplied_csrf, expected_csrf):
+        abort(400, description='Invalid verification form. Reload the verification page.')
+    token = (request.form.get('token') or '').strip()
+    failure = None
+    # One transaction serializes attempts, replay checks, and consuming a challenge.
+    with _database() as db:
+        db.execute('BEGIN IMMEDIATE')
+        current = db.execute('SELECT * FROM challenges WHERE id=?', (row['id'],)).fetchone()
+        if not current or current['expires'] <= time.time() or current['attempts'] >= MAX_ATTEMPTS:
+            failure = ('The pending login expired. Sign in again.', 401)
         else:
-            user_secret = load_user_secret(username, auth_user_file)
-        if user_secret:
-            totp = pyotp.TOTP(user_secret)
-            if totp.verify(token):
-                #session['authenticated'] = True
-                #session['login'] = 'true'
-                #session['user'] = username
-                #return f"Welcome, {username}! You are fully logged in."
-                roles = session.get('pending_roles')
-                user_session = handle_local_login(username, roles)
-                create_session(user_session)
-                session.pop('pending_roles', None)
-                session['authenticated'] = True
-                logging.info("Auth2fa logged in user '" + username + "'.")
-                return redirect('/almond/admin')                
+            state = _payload(current)
+            user = state['user']
+            principal = _principal(user)
+            secret = _secret_for(user)
+            setup_secret = state.get('setup_secret')
+            usage = db.execute('SELECT * FROM otp_usage WHERE principal=?', (principal,)).fetchone()
+            if usage and usage['locked_until'] > time.time():
+                failure = ('Too many verification attempts. Try again in five minutes.', 429)
             else:
-                logging.warning("Auth2fa: Invalid 2FA token from user '" + username + "'.")
-                return "Invalid 2FA token.", 401
-        else:
-            logging.warning("Auth2fa: 2FA is not enabled for user '" + username + "'.")
-            return "2FA is not enabled for this account.", 400
+                if secret and setup_secret and not hmac.compare_digest(secret, setup_secret):
+                    failure = ('This account was enrolled by another login. Sign in again.', 409)
+                else:
+                    candidate_secret = secret or setup_secret
+                    counter = _matched_counter(candidate_secret, token) if candidate_secret else None
+                    if counter is None or (usage and counter <= usage['last_counter']):
+                        failures = 1
+                        if usage and not usage['locked_until']:
+                            failures += usage['failures']
+                        locked_until = time.time() + CHALLENGE_TTL if failures >= MAX_ATTEMPTS else 0
+                        db.execute('''INSERT INTO otp_usage(principal,last_counter,failures,locked_until)
+                            VALUES (?, -1, ?, ?) ON CONFLICT(principal) DO UPDATE SET
+                            failures=excluded.failures,locked_until=excluded.locked_until''',
+                            (principal, failures, locked_until))
+                        db.execute('UPDATE challenges SET attempts=attempts+1 WHERE id=?', (row['id'],))
+                        failure = (('Too many verification attempts. Try again in five minutes.', 429)
+                                   if locked_until else ('Invalid or already-used 2FA token.', 401))
+                    elif not secret and not save_user_secret(user['username'], candidate_secret, identity=user):
+                        failure = ('Enrollment already exists. Sign in again.', 409)
+                    else:
+                        db.execute('''INSERT INTO otp_usage(principal,last_counter,failures,locked_until)
+                            VALUES (?, ?, 0, 0) ON CONFLICT(principal) DO UPDATE SET
+                            last_counter=excluded.last_counter,failures=0,locked_until=0''', (principal, counter))
+                        db.execute('DELETE FROM challenges WHERE id=?', (row['id'],))
+    if failure:
+        return failure
+    create_session(user, state.get('tokens'), two_factor_verified=True)
+    return redirect('/almond/admin')
 
-    #return '''
-    #    <h1>Two-Factor Authentication</h1>
-    #    <form method="post">
-    #        Enter your 2FA token: <input name="token" type="text"><br>
-    #        <input type="submit" value="Verify">
-    #    </form>
-    #'''
-    logging.info("Rendering template verify.html")
-    return render_template('verify.html', logon_image=logon_img, username=username)
 
 @auth_blueprint.route('/protected')
 def protected():
-    if not session.get('authenticated'):
-        logging.warning("Auth2fa: No session found for authenticated. Redirecting to auth.login")
+    from api.login_handler import is_logged_in
+    if not is_logged_in() or not session.get('authenticated'):
         return redirect(url_for('auth.login'))
-    return "This is a protected page accessible only to fully authenticated users."
+    return 'This is a protected page accessible only to fully authenticated users.'

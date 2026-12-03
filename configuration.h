@@ -2,6 +2,8 @@
 #define ALMOND_CONFIG_STRUCTURES_HEADER
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <netinet/in.h>
 
 typedef struct {
 	int intval;
@@ -12,6 +14,11 @@ typedef struct ConfigEntry {
 	const char* name;
 	void (*process)(ConfVal value);
 } ConfigEntry;
+
+int read_almond_config(const char *path, const ConfigEntry *entries, size_t count, bool reloading);
+bool config_parse_bool(ConfVal value, bool *result);
+void config_report_error(const char *message);
+bool config_host_allowed(struct in_addr address);
 
 // Configuration processing functions
 void process_allow_all_hosts(ConfVal);

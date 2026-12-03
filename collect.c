@@ -8,6 +8,9 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <math.h>
+#include <ctype.h>
+#include <errno.h>
+#include "collect.h"
 
 #define DEVICE_LENGTH 64 
 #define PATH_LENGTH 200
@@ -20,7 +23,8 @@ static char *ltrim(char *s) {
 }
 
 void detect_memory_type(char *out, size_t out_size) {
-    strncpy(out, "unknown", out_size);
+    if (!out_size) return;
+    snprintf(out, out_size, "unknown");
 
     // --- 1. Try sysfs SMBIOS (bare metal + some VMs) ---
     FILE *fp = fopen("/sys/firmware/dmi/tables/DMI", "rb");
@@ -30,11 +34,11 @@ void detect_memory_type(char *out, size_t out_size) {
         fclose(fp);
 
         if (n > 0) {
-            if (memmem(buf, n, "DDR5", 4)) { strncpy(out, "DDR5", out_size); return; }
-            if (memmem(buf, n, "DDR4", 4)) { strncpy(out, "DDR4", out_size); return; }
-            if (memmem(buf, n, "DDR3", 4)) { strncpy(out, "DDR3", out_size); return; }
-            if (memmem(buf, n, "LPDDR5", 6)) { strncpy(out, "LPDDR5", out_size); return; }
-            if (memmem(buf, n, "LPDDR4", 6)) { strncpy(out, "LPDDR4", out_size); return; }
+            if (memmem(buf, n, "DDR5", 4)) { snprintf(out, out_size, "DDR5"); return; }
+            if (memmem(buf, n, "DDR4", 4)) { snprintf(out, out_size, "DDR4"); return; }
+            if (memmem(buf, n, "DDR3", 4)) { snprintf(out, out_size, "DDR3"); return; }
+            if (memmem(buf, n, "LPDDR5", 6)) { snprintf(out, out_size, "LPDDR5"); return; }
+            if (memmem(buf, n, "LPDDR4", 6)) { snprintf(out, out_size, "LPDDR4"); return; }
         }
     }
 
@@ -47,8 +51,8 @@ void detect_memory_type(char *out, size_t out_size) {
             if (p) {
                 p += 5;
                 while (*p == ' ' || *p == '\t') p++;
-                strncpy(out, p, out_size);
-                out[strcspn(out, "\n")] = 0;
+                p[strcspn(p, "\r\n")] = 0;
+                snprintf(out, out_size, "%s", p);
                 pclose(fp);
                 return;
             }
@@ -76,7 +80,7 @@ void detect_memory_type(char *out, size_t out_size) {
     }
 
     // --- 4. Final fallback ---
-    strncpy(out, "unknown", out_size);
+    snprintf(out, out_size, "unknown");
 }
 
 static int read_first_line(const char *path, char *out, size_t max) {
@@ -95,7 +99,7 @@ static void add_if_known(struct json_object *obj,
                          const char *key,
                          const char *value)
 {
-    if (value && strcmp(value, "unknown") != 0 && strlen(value) > 0)
+    if (obj && value && *value && strcmp(value, "unknown") != 0)
         json_object_object_add(obj, key, json_object_new_string(value));
 }
 
@@ -103,15 +107,15 @@ static void add_if_positive(struct json_object *obj,
                             const char *key,
                             int value)
 {
-    if (value > 0)
+    if (obj && value > 0)
         json_object_object_add(obj, key, json_object_new_int(value));
 }
 
 static int object_is_empty(struct json_object *obj) {
-    return json_object_object_length(obj) == 0;
+    return !obj || json_object_object_length(obj) == 0;
 }
 
-struct json_object* create_labels_json() {
+struct json_object* create_labels_json(void) {
         struct json_object *root = json_object_new_object();
 
         // Array under "labels"
@@ -134,95 +138,12 @@ struct json_object* create_labels_json() {
         return root;
 }
 
-struct json_object* read_labels(const char *filename) {
-    FILE *fp = fopen(filename, "r");
-    if (!fp) return NULL;
-
-    struct json_object *array = json_object_new_array();
-    char buffer[2048];
-    int id = 0;
-
-    while (fgets(buffer, sizeof(buffer), fp)) {
-
-        // Detect truncated line (too long for buffer)
-        bool truncated = (strchr(buffer, '\n') == NULL);
-
-        // Trim leading whitespace
-        char *line = buffer;
-        while (*line == ' ' || *line == '\t' || *line == '\n')
-            line++;
-
-        // Skip comments and empty lines
-        if (*line == '#' || *line == '\0')
-            continue;
-
-        // Create wrapper object
-        struct json_object *entry = json_object_new_object();
-        json_object_object_add(entry, "id", json_object_new_int(id++));
-
-        //
-        // Extract service name [name]
-        //
-        char *lb = strchr(line, '[');
-        char *rb = strchr(line, ']');
-
-        if (lb && rb && rb > lb + 1) {
-            char service[256];
-            size_t len = rb - lb - 1;
-            if (len >= sizeof(service)) len = sizeof(service) - 1;
-
-            strncpy(service, lb + 1, len);
-            service[len] = '\0';
-
-            json_object_object_add(entry, "service",
-                json_object_new_string(service));
-        } else {
-            json_object_object_add(entry, "service",
-                json_object_new_string("unknown"));
-        }
-
-        //
-        // If line was too long → mark as unparsable
-        //
-        if (truncated) {
-            json_object_object_add(entry, "labels",
-                json_object_new_string("unparsable"));
-            json_object_array_add(array, entry);
-            continue;
-        }
-
-        //
-        // Extract JSON labels if present
-        //
-        char *json_start = strchr(line, '{');
-
-        if (json_start) {
-            struct json_object *parsed = json_tokener_parse(json_start);
-            if (parsed) {
-                json_object_object_add(entry, "labels", parsed);
-                json_object_array_add(array, entry);
-                continue;
-            }
-        }
-
-        // No JSON found → labels: "none"
-        json_object_object_add(entry, "labels",
-            json_object_new_string("none"));
-
-        json_object_array_add(array, entry);
-    }
-
-    fclose(fp);
-    return array;
-}
-
-
 // ------------------------------------------------------------
 // Virtualization detection
 // ------------------------------------------------------------
 
 static const char* detect_virtualization() {
-    static char product[256];
+    char product[256];
 
     if (read_first_line("/sys/class/dmi/id/product_name", product, sizeof(product))) {
         if (strstr(product, "KVM")) return "KVM";
@@ -245,7 +166,8 @@ struct json_object* get_system_info(bool verbose) {
 
     // ---------------- OS INFO ----------------
     struct utsname uts;
-    uname(&uts);
+    if (!root || uname(&uts) != 0)
+        return root;
 
     struct json_object *os = json_object_new_object();
     add_if_known(os, "sysname", uts.sysname);
@@ -253,10 +175,13 @@ struct json_object* get_system_info(bool verbose) {
     add_if_known(os, "version", uts.version);
     add_if_known(os, "machine", uts.machine);
 
-    if (!object_is_empty(os))
+    if (os && !object_is_empty(os))
         json_object_object_add(root, "os", os);
     else
         json_object_put(os);
+
+    if (!verbose)
+        return root;
 
     // ---------------- CPU INFO ----------------
     FILE *fp = fopen("/proc/cpuinfo", "r");
@@ -293,7 +218,7 @@ struct json_object* get_system_info(bool verbose) {
     add_if_known(cpu, "vendor", vendor);
     add_if_positive(cpu, "cores", cores);
 
-    if ((!object_is_empty(cpu)) && verbose)
+    if ((!object_is_empty(cpu)))
         json_object_object_add(root, "cpu", cpu);
     else
         json_object_put(cpu);
@@ -305,7 +230,7 @@ struct json_object* get_system_info(bool verbose) {
     struct json_object *memory = json_object_new_object();
     add_if_known(memory, "type", memtype);
 
-    if ((!object_is_empty(memory)) && verbose)
+    if ((!object_is_empty(memory)))
         json_object_object_add(root, "memory", memory);
     else
         json_object_put(memory);*/
@@ -316,7 +241,7 @@ struct json_object* get_system_info(bool verbose) {
     struct json_object *memory = json_object_new_object();
     add_if_known(memory, "type", memtype);
 
-    if ((!object_is_empty(memory)) && verbose)
+    if ((!object_is_empty(memory)))
         json_object_object_add(root, "memory", memory);
     else
         json_object_put(memory);
@@ -334,7 +259,6 @@ struct json_object* get_system_info(bool verbose) {
             if (strncmp(entry->d_name, "loop", 4) == 0) continue;
             if (strncmp(entry->d_name, "ram", 3) == 0) continue;
             if (strncmp(entry->d_name, "vd", 2) == 0) continue;   // optional
-            if (strcmp(model, "unknown") == 0) continue;          // optional
 
             char model_path[256];
             char rot_path[256];
@@ -355,7 +279,7 @@ struct json_object* get_system_info(bool verbose) {
             add_if_known(disk, "model", model);
             add_if_known(disk, "type", type);
 
-            if (!object_is_empty(disk))
+            if (disks && !object_is_empty(disk))
                 json_object_array_add(disks, disk);
             else
                 json_object_put(disk);
@@ -363,7 +287,7 @@ struct json_object* get_system_info(bool verbose) {
         closedir(dir);
     }
 
-    if ((json_object_array_length(disks) > 0) && verbose)
+    if (disks && json_object_array_length(disks) > 0)
         json_object_object_add(root, "disks", disks);
     else
         json_object_put(disks);
@@ -379,7 +303,7 @@ struct json_object* get_system_info(bool verbose) {
     add_if_known(bios, "vendor", bios_vendor);
     add_if_known(bios, "version", bios_version);
 
-    if ((!object_is_empty(bios)) && verbose)
+    if ((!object_is_empty(bios)))
         json_object_object_add(root, "bios", bios);
     else
         json_object_put(bios);
@@ -395,7 +319,7 @@ struct json_object* get_system_info(bool verbose) {
     add_if_known(board, "vendor", board_vendor);
     add_if_known(board, "name", board_name);
 
-    if ((!object_is_empty(board)) && verbose)
+    if ((!object_is_empty(board)))
         json_object_object_add(root, "board", board);
     else
         json_object_put(board);
@@ -407,14 +331,14 @@ struct json_object* get_system_info(bool verbose) {
     struct json_object *chassis = json_object_new_object();
     add_if_known(chassis, "type", chassis_type);
 
-    if ((!object_is_empty(chassis)) && verbose)
+    if ((!object_is_empty(chassis)))
         json_object_object_add(root, "chassis", chassis);
     else
         json_object_put(chassis);
 
     // ---------------- VIRTUALIZATION ----------------
     const char *virt = detect_virtualization();
-    if ((strcmp(virt, "BareMetal/Unknown") != 0) && verbose)
+    if ((strcmp(virt, "BareMetal/Unknown") != 0))
         json_object_object_add(root, "virtualization", json_object_new_string(virt));
 
     // ---------------- GPU ----------------
@@ -457,7 +381,7 @@ struct json_object* get_system_info(bool verbose) {
             add_if_known(gpu, "device", device);
             add_if_known(gpu, "driver", driver);
 
-            if ((!object_is_empty(gpu)) && verbose)
+            if ((!object_is_empty(gpu)))
                 json_object_object_add(root, "gpu", gpu);
             else
                 json_object_put(gpu);
@@ -500,7 +424,7 @@ struct json_object* get_system_info(bool verbose) {
             add_if_known(pci, "device", device);
             add_if_known(pci, "class", classcode);
 
-            if (!object_is_empty(pci))
+            if (pci_array && !object_is_empty(pci))
                 json_object_array_add(pci_array, pci);
             else
                 json_object_put(pci);
@@ -508,7 +432,7 @@ struct json_object* get_system_info(bool verbose) {
         closedir(pcidir);
     }
 
-    if ((json_object_array_length(pci_array) > 0) && verbose)
+    if (pci_array && json_object_array_length(pci_array) > 0)
         json_object_object_add(root, "pci", pci_array);
     else
         json_object_put(pci_array);
@@ -548,7 +472,7 @@ struct json_object* get_system_info(bool verbose) {
             add_if_known(usb, "product", product);
             add_if_known(usb, "class", classcode);
 
-            if (!object_is_empty(usb))
+            if (usb_array && !object_is_empty(usb))
                 json_object_array_add(usb_array, usb);
             else
                 json_object_put(usb);
@@ -556,7 +480,7 @@ struct json_object* get_system_info(bool verbose) {
         closedir(usbdir);
     }
 
-    if ((json_object_array_length(usb_array) > 0) && verbose)
+    if (usb_array && json_object_array_length(usb_array) > 0)
         json_object_object_add(root, "usb", usb_array);
     else
         json_object_put(usb_array);
@@ -609,7 +533,7 @@ struct json_object* get_system_info(bool verbose) {
             add_if_known(iface, "device", device);
             add_if_known(iface, "type", iftype);
 
-           if (!object_is_empty(iface))
+           if (net_array && !object_is_empty(iface))
                 json_object_array_add(net_array, iface);
            else
                 json_object_put(iface);
@@ -617,7 +541,7 @@ struct json_object* get_system_info(bool verbose) {
         closedir(netdir);
     }
 
-    if ((json_object_array_length(net_array) > 0) && verbose)
+    if (net_array && json_object_array_length(net_array) > 0)
         json_object_object_add(root, "network", net_array);
     else
         json_object_put(net_array);
@@ -625,127 +549,295 @@ struct json_object* get_system_info(bool verbose) {
     return root;
 }
 
-static double round2(double x) {
-    return floor(x * 100.0 + 0.5) / 100.0;
+typedef struct {
+    char *label;
+    char *value;
+    const char *unit;
+    char *limits[4];
+} PerfMetric;
+
+static bool perf_separator(char ch)
+{
+    return isspace((unsigned char)ch) || ch == ',';
 }
 
-struct json_object* parse_perfdata(const char *plugin_output)
+static bool numeric_text(const char *text, char **end)
 {
-    if (!plugin_output) return NULL;
-    const char *sep = strchr(plugin_output, '|');
-    if (!sep) return NULL;
+    errno = 0;
+    double number = strtod(text, end);
+    return *end != text && errno != ERANGE && isfinite(number);
+}
 
-    sep++; // move past '|'
-
-    char *data = strdup(sep);
-    if (!data) return NULL;
-
-    // Replace commas with spaces
-    for (char *p = data; *p; p++) {
-        if (*p == ',') *p = ' ';
+static bool valid_limit(const char *text, bool allow_range)
+{
+    if (!text || !*text)
+        return false;
+    char *end;
+    if (allow_range && *text == '@')
+        ++text;
+    if (allow_range && (*text == ':' || *text == '~')) {
+        end = (char *)text;
+        if (*end == '~')
+            ++end;
+    } else if (!numeric_text(text, &end)) {
+        return false;
     }
+    if (!*end)
+        return end != text && *text != '~';
+    if (!allow_range || *end != ':')
+        return false;
+    ++end;
+    return !*end || (numeric_text(end, &end) && !*end);
+}
 
-    struct json_object *metrics = json_object_new_object();
-    if (!metrics) {
-        free(data);
-        return NULL;
+static const char *metric_unit(const char *unit)
+{
+    static const char *const units[] = {"s", "ms", "us", "B", "KB", "MB", "GB", "TB", "c"};
+    if (strcmp(unit, "%") == 0)
+        return "percent";
+    for (size_t i = 0; i < sizeof units / sizeof units[0]; ++i) {
+        if (strcmp(unit, units[i]) == 0)
+            return units[i];
     }
+    return NULL;
+}
 
-    /* Reentrant: used from plugin execution threads. */
-    char *saveptr = NULL;
-    char *token = strtok_r(data, " ", &saveptr);
-    while (token) {
-
-        char *eq = strchr(token, '=');
-        if (!eq) {
-            token = strtok_r(NULL, " ", &saveptr);
-            continue;
-        }
-
-        *eq = '\0';
-        const char *name = token;
-        char *value = eq + 1;
-
-        // Split thresholds: value;warn;crit;min;max
-        char *warn = NULL;
-        char *crit = NULL;
-        char *min = NULL;
-        char *max = NULL;
-
-        char *p = strchr(value, ';');
-        if (p) {
-            *p = '\0';
-            warn = p + 1;
-
-            p = strchr(warn, ';');
-            if (p) {
-                *p = '\0';
-                crit = p + 1;
-
-                p = strchr(crit, ';');
-                if (p) {
-                    *p = '\0';
-                    min = p + 1;
-
-                    p = strchr(min, ';');
-                    if (p) {
-                        *p = '\0';
-                        max = p + 1;
-                    }
-                }
+/* Parses one label, leaving cursor just after '=' on success. */
+static char *read_metric_label(char **cursor)
+{
+    char *text = *cursor;
+    char *label = text;
+    if (*text == '\'') {
+        label = ++text;
+        char *out = label;
+        while (*text) {
+            if (*text == '\'') {
+                if (text[1] != '\'')
+                    break;
+                ++text;
             }
+            *out++ = *text++;
         }
-
-        // Remove trailing %
-        char *unit = NULL;
-        size_t len = strlen(value);
-        if (len > 0 && value[len - 1] == '%') {
-            value[len - 1] = '\0';
-            unit = "percent";
-        }
-
-        // Build metric object
-        struct json_object *obj = json_object_new_object();
-        if (!obj) {
-            json_object_put(metrics);
-            free(data);
+        if (*text != '\'') {
+            *cursor = text;
             return NULL;
         }
-
-        char buf[32];
-	snprintf(buf, sizeof(buf), "%.2f", round2(atof(value)));
-	json_object_object_add(obj, "value", json_object_new_string(buf));
-        if (unit)
-            json_object_object_add(obj, "unit",
-                json_object_new_string(unit));
-
-        if (warn && strlen(warn) > 0) {
-		snprintf(buf, sizeof(buf), "%.2f", round2(atof(warn)));
-   	 	json_object_object_add(obj, "warn", json_object_new_string(buf));
-        }
-
-        if (crit && strlen(crit) > 0) {
-		snprintf(buf, sizeof(buf), "%.2f", round2(atof(crit)));
-                json_object_object_add(obj, "crit", json_object_new_string(buf));
-
-	}
-
-        if (min && strlen(min) > 0) {
-		snprintf(buf, sizeof(buf), "%.2f", round2(atof(min)));
-                json_object_object_add(obj, "min", json_object_new_string(buf));
-	}
-
-        if (max && strlen(max) > 0) {
-		snprintf(buf, sizeof(buf), "%.2f", round2(atof(max)));
-                json_object_object_add(obj, "max", json_object_new_string(buf));
-	}
-
-        json_object_object_add(metrics, name, obj);
-
-        token = strtok_r(NULL, " ", &saveptr);
+        ++text;
+        *out = '\0';
+    } else {
+        while (*text && *text != '=' && !perf_separator(*text))
+            ++text;
     }
-
-    free(data);
-    return metrics;
+    if (*text != '=') {
+        *cursor = text;
+        return NULL;
+    }
+    *text++ = '\0';
+    *cursor = text;
+    return *label ? label : NULL;
 }
 
+static bool next_metric(char **cursor, PerfMetric *metric)
+{
+    char *text = *cursor;
+    while (*text) {
+        if (perf_separator(*text)) {
+            ++text;
+            continue;
+        }
+        char *label = read_metric_label(&text);
+        if (!label)
+            continue;
+
+        char *sample = text;
+        while (*text && !perf_separator(*text))
+            ++text;
+        if (*text)
+            *text++ = '\0';
+
+        PerfMetric candidate = {.label = label, .value = sample};
+        char *remaining = strchr(sample, ';');
+        for (size_t i = 0; remaining && i < 4; ++i) {
+            *remaining++ = '\0';
+            candidate.limits[i] = remaining;
+            remaining = strchr(remaining, ';');
+        }
+        if (remaining)
+            continue;
+
+        char *unit;
+        if (*sample == 'U')
+            unit = sample + 1;
+        else if (!numeric_text(sample, &unit))
+            continue;
+
+        candidate.unit = metric_unit(unit);
+        if (*unit && !candidate.unit)
+            continue;
+        *unit = '\0';
+        *metric = candidate;
+        *cursor = text;
+        return true;
+    }
+    *cursor = text;
+    return false;
+}
+
+static bool add_metric_string(struct json_object *object, const char *key, const char *value)
+{
+    struct json_object *field = json_object_new_string(value);
+    if (!field)
+        return false;
+    if (json_object_object_add(object, key, field) == 0)
+        return true;
+    json_object_put(field);
+    return false;
+}
+
+static struct json_object *metric_json(const PerfMetric *metric)
+{
+    static const char *const limits[] = {"warn", "crit", "min", "max"};
+    struct json_object *object = json_object_new_object();
+    if (!object)
+        return NULL;
+    bool ok = add_metric_string(object, "value", metric->value) &&
+              (!metric->unit || add_metric_string(object, "unit", metric->unit));
+    for (size_t i = 0; ok && i < 4; ++i) {
+        if (valid_limit(metric->limits[i], i < 2))
+            ok = add_metric_string(object, limits[i], metric->limits[i]);
+    }
+    if (ok)
+        return object;
+    json_object_put(object);
+    return NULL;
+}
+
+struct json_object *parse_perfdata(const char *output)
+{
+    const char *separator = output ? strchr(output, '|') : NULL;
+    if (!separator)
+        return NULL;
+    char *buffer = strdup(separator + 1);
+    struct json_object *metrics = json_object_new_object();
+    if (!buffer || !metrics)
+        goto fail;
+
+    char *cursor = buffer;
+    PerfMetric metric;
+    while (next_metric(&cursor, &metric)) {
+        struct json_object *object = metric_json(&metric);
+        if (!object || json_object_object_add(metrics, metric.label, object) != 0) {
+            json_object_put(object);
+            goto fail;
+        }
+    }
+    free(buffer);
+    return metrics;
+
+fail:
+    free(buffer);
+    json_object_put(metrics);
+    return NULL;
+}
+
+static void write_label_value(FILE *file, const char *value)
+{
+    for (const char *p = value; *p; ++p) {
+        if (*p == '\n') {
+            fputs("\\n", file);
+        } else {
+            if (*p == '"' || *p == '\\')
+                fputc('\\', file);
+            fputc((unsigned char)*p, file);
+        }
+    }
+}
+
+static void metric_name(FILE *file, const char *name, bool lower, bool allow_colon)
+{
+    for (const char *p = name; *p; ++p) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch == '/' || ch == '[' || ch == ']')
+            continue;
+        bool valid = isalnum(ch) || ch == '_' || (allow_colon && ch == ':');
+        fputc(valid ? (lower ? tolower(ch) : ch) : '_', file);
+    }
+}
+
+static void qualified_name(FILE *file, const char *prefix, const char *name)
+{
+    if (!isalpha((unsigned char)*prefix) && *prefix != '_' && *prefix != ':')
+        fputc('_', file);
+    metric_name(file, prefix, false, true);
+    fputc('_', file);
+    metric_name(file, name, true, true);
+}
+
+static void labels_start(FILE *file, const char *hostname)
+{
+    fputs("{hostname=\"", file);
+    write_label_value(file, hostname);
+    fputc('"', file);
+}
+
+static void write_result_metric(FILE *file, const char *prefix, const char *hostname,
+                                const char *name, const char *description, const char *output,
+                                int status, bool perfdata)
+{
+    qualified_name(file, prefix, name);
+    labels_start(file, hostname);
+    if (perfdata) {
+        fputs(", service=\"", file);
+        write_label_value(file, description);
+        fputs("\", value=\"", file);
+    } else {
+        fputs(", ", file);
+        if (!isalpha((unsigned char)*name) && *name != '_')
+            fputc('_', file);
+        metric_name(file, name, true, false);
+        fputs("_result=\"", file);
+    }
+    write_label_value(file, output);
+    fprintf(file, "\"} %d\n", status);
+}
+
+int write_plugin_metrics(FILE *file, const char *prefix, const char *hostname,
+                         const char *name, const char *description, const char *output,
+                         int status, bool perfdata)
+{
+    const char *separator = perfdata ? strchr(output, '|') : NULL;
+    if (!separator) {
+        write_result_metric(file, prefix, hostname, name, description, output, status, perfdata);
+        return ferror(file) ? -1 : 0;
+    }
+
+    char *buffer = strdup(separator + 1);
+    if (!buffer)
+        return -1;
+    char *cursor = buffer;
+    PerfMetric metric;
+    while (next_metric(&cursor, &metric)) {
+        if (strcmp(metric.value, "U") == 0)
+            continue;
+        qualified_name(file, prefix, name);
+        fputc('_', file);
+        metric_name(file, metric.label, true, true);
+        labels_start(file, hostname);
+        fputs(", service=\"", file);
+        write_label_value(file, description);
+        fputs("\", key=\"", file);
+        /* Keep the established lowercase, slash-free key. */
+        for (char *p = metric.label; *p; ++p)
+            *p = (char)tolower((unsigned char)*p);
+        char *out = metric.label;
+        for (const char *p = metric.label; *p; ++p) {
+            if (*p != '/')
+                *out++ = *p;
+        }
+        *out = '\0';
+        write_label_value(file, metric.label);
+        fprintf(file, "\"} %s\n", metric.value);
+    }
+    free(buffer);
+    return ferror(file) ? -1 : 0;
+}

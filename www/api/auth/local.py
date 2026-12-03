@@ -1,11 +1,15 @@
 import json
+import logging
 from werkzeug.security import check_password_hash
 from .base import AuthProvider
+
+logger = logging.getLogger(__name__)
+
 
 class LocalProvider(AuthProvider):
     name = "local"
     def __init__(self, users_file="/etc/almond/users.conf"):
-        self.users = self._load_users(users_file)
+        self.users_file = users_file
 
     def _load_users(self, path):
         users = {}
@@ -17,6 +21,8 @@ class LocalProvider(AuthProvider):
                         continue
                     try:
                         entry = json.loads(line)
+                        if not isinstance(entry, dict):
+                            continue
                         for username, value in entry.items():
                             if isinstance(value, str):
                                 users[username] = {
@@ -31,9 +37,9 @@ class LocalProvider(AuthProvider):
                                     "roles": roles,
                                 }
                     except json.JSONDecodeError:
-                        print(f"Skipping invalid JSON line in {path}: {line}")
-        except FileNotFoundError:
-            print(f"Local user file not found: {path}")
+                        logger.warning("Skipped invalid JSON in the local credentials file.")
+        except OSError:
+            logger.warning("Could not read the local credentials file.")
         return users
 
     def authenticate(self, **kwargs):
@@ -43,18 +49,23 @@ class LocalProvider(AuthProvider):
         if not username or not password:
             return None
 
-        user_record = self.users.get(username)
+        user_record = self._load_users(self.users_file).get(username)
         if not user_record:
             return None
 
         stored_hash = user_record.get("password_hash")
-        if not stored_hash:
+        if not isinstance(stored_hash, str) or not stored_hash:
             return None
 
-        if not check_password_hash(stored_hash, password):
+        try:
+            if not check_password_hash(stored_hash, password):
+                return None
+        except (ValueError, TypeError):
             return None
 
         roles = user_record.get("roles", [])
+        if not isinstance(roles, list) or not all(isinstance(role, str) for role in roles):
+            return None
 
         # Return a token-like structure for consistency
         return {

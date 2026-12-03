@@ -20,9 +20,6 @@ extern volatile sig_atomic_t is_stopping;
 
 extern char* pluginDir;
 extern char* storeDir;
-extern char* socket_message;
-extern char* customMonitorVals;
-extern char* api_args;
 extern char* pluginCommand;
 extern char* storeName;
 extern PluginItem **g_plugins;

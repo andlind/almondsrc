@@ -1,192 +1,122 @@
-from opentelemetry.sdk.metrics import MeterProvider
+"""Export Almond check results to an OTLP/HTTP collector."""
+
+import logging
+from threading import Lock
+
+from opentelemetry._logs.severity import SeverityNumber
+from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
-from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
-from opentelemetry.sdk.resources import Resource
-from opentelemetry.metrics import get_meter_provider, set_meter_provider
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
-from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
-from opentelemetry._logs import set_logger_provider
-from opentelemetry._logs.severity import SeverityNumber
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+from opentelemetry.sdk.resources import Resource
 
-#OTLP_ENDPOINT = "http://localhost:4318"   # or your custom endpoint
-OTLP_METRICS_ENDPOINT = "http://host.docker.internal:4318/v1/metrics"
-OTLP_LOGS_ENDPOINT = "http://host.docker.internal:4318/v1/logs"
 
-resource = Resource.create({
-    "service.name": "almond-monitoring",
-})
+logger = logging.getLogger(__name__)
+_endpoint = "http://host.docker.internal:4318"
+_pipeline = None
+_lock = Lock()
 
-exporter = OTLPMetricExporter(
-    endpoint=OTLP_METRICS_ENDPOINT,
-    timeout=5,
-)
-
-#reader = PeriodicExportingMetricReader(
-#    exporter,
-#    export_interval_millis=1000 )
-
-reader = PeriodicExportingMetricReader(exporter)
-
-provider = MeterProvider(
-    resource=resource,
-    metric_readers=[reader]
-)
-
-set_meter_provider(provider)
-meter = get_meter_provider().get_meter("almond")
-
-logger_provider = LoggerProvider(resource=resource)
-log_exporter = OTLPLogExporter(endpoint=OTLP_LOGS_ENDPOINT)
-
-logger_provider.add_log_record_processor(
-    BatchLogRecordProcessor(log_exporter)
-)
-
-set_logger_provider(logger_provider)
-otel_logger = logger_provider.get_logger("almond-logs")
 
 class CollectorConnectionError(Exception):
-    pass
+    """Compatibility exception for existing HowRU callers."""
+
+
+class _ExportPipeline:
+    def __init__(self, endpoint):
+        resource = Resource.create({"service.name": "almond-monitoring"})
+        metric_exporter = OTLPMetricExporter(endpoint=endpoint + "/v1/metrics", timeout=5)
+        reader = PeriodicExportingMetricReader(metric_exporter)
+        self.meter_provider = MeterProvider(resource=resource, metric_readers=[reader])
+
+        log_exporter = OTLPLogExporter(endpoint=endpoint + "/v1/logs")
+        self.logger_provider = LoggerProvider(resource=resource)
+        self.logger_provider.add_log_record_processor(BatchLogRecordProcessor(log_exporter))
+
+        # Use local providers so endpoint changes do not replace global SDK providers.
+        self.meter = self.meter_provider.get_meter("almond")
+        self.log = self.logger_provider.get_logger("almond-logs")
+
+    def shutdown(self):
+        try:
+            self.meter_provider.shutdown()
+        finally:
+            self.logger_provider.shutdown()
+
 
 def set_otlp_endpoint(url):
-    global OTLP_METRICS_ENDPOINT, OTLP_LOGS_ENDPOINT
-    OTLP_METRICS_ENDPOINT = url.rstrip("/") + "/v1/metrics"  # normalize
-    OTLP_LOGS_ENDPOINT = url.rstrip("/") + "/v1/logs"
+    """Use a collector base URL for subsequent metrics and logs."""
+    global _endpoint, _pipeline
+    endpoint = url.strip().rstrip("/")
+    with _lock:
+        if endpoint == _endpoint:
+            return
+        _endpoint = endpoint
+        previous_pipeline = _pipeline
+        _pipeline = None
+
+    # Let the old SDK providers finish queued exports to the previous endpoint.
+    # The next batch can start on the new endpoint while they shut down.
+    if previous_pipeline is not None:
+        previous_pipeline.shutdown()
+
 
 def clean_attributes(attrs):
-    return {k: v for k, v in attrs.items() if v is not None}
+    return {key: value for key, value in attrs.items() if value is not None}
+
 
 def nagios_to_otel_severity(code):
     if code == 0:
         return SeverityNumber.INFO
     if code == 1:
         return SeverityNumber.WARN
-    if code == 2:
-        return SeverityNumber.ERROR
     return SeverityNumber.ERROR
 
-def export_metrics_via_http(otel_objects):
-    payload = {"resourceMetrics": []}
 
-    for obj in otel_objects:
-        payload["resourceMetrics"].append({
-            "resource": {
-                "attributes": [
-                    {"key": "plugin.name", "value": {"stringValue": obj["resource"]["plugin.name"]}},
-                    {"key": "service.name", "value": {"stringValue": obj["resource"]["service.name"]}}
-                ]
-            },
-            "scopeMetrics": [
-                {"metrics": obj["metrics"]}
-            ]
-        })
+def _record_metrics(meter, metrics, host):
+    for metric in metrics:
+        name = metric["name"]
+        unit = metric.get("unit", "")
 
-    try:
-        requests.post(
-            f"{OTLP_ENDPOINT}/v1/metrics",
-            json=payload,
-            timeout=3
-        )
-    except requests.exceptions.ConnectionError:
-        raise CollectorConnectionError(
-            f"No OpenTelemetry Collector reachable at {OTLP_ENDPOINT}"
-        )
+        if "gauge" in metric:
+            gauge = meter.create_gauge(name, unit=unit, description="Nagios gauge metric")
+            for point in metric["gauge"]["dataPoints"]:
+                attributes = clean_attributes(point["attributes"])
+                # Status and output change between runs. Keep them in logs so
+                # recovery records a new value for the same metric series.
+                attributes.pop("plugin.output", None)
+                attributes.pop("plugin.status", None)
+                gauge.set(point["asDouble"], attributes={"host.name": host, **attributes})
+        elif "histogram" in metric:
+            histogram = meter.create_histogram(name, unit=unit, description="Nagios histogram metric")
+            for point in metric["histogram"]["dataPoints"]:
+                if "sum" not in point:
+                    logger.warning("Nagios histogram %s is missing a sum", name)
+                    continue
+                attributes = clean_attributes(point["attributes"])
+                histogram.record(point["sum"], attributes={"host.name": host, **attributes})
+        else:
+            logger.warning("Skipping unknown Nagios metric type for %s", name)
 
-
-def export_logs_via_http(otel_objects):
-    payload = {"resourceLogs": []}
-
-    for obj in otel_objects:
-        payload["resourceLogs"].append({
-            "resource": {
-                "attributes": [
-                    {"key": "plugin.name", "value": {"stringValue": obj["resource"]["plugin.name"]}},
-                    {"key": "service.name", "value": {"stringValue": obj["resource"]["service.name"]}}
-                ]
-            },
-            "scopeLogs": [
-                {"logRecords": obj["logs"]}
-            ]
-        })
-
-    try:
-        requests.post(
-            f"{OTLP_ENDPOINT}/v1/logs",
-            json=payload,
-            timeout=3
-        )
-    except requests.exceptions.ConnectionError:
-        raise CollectorConnectionError(
-            f"No OpenTelemetry Collector reachable at {OTLP_ENDPOINT}"
-        )
 
 def export_otel_data(otel_objects):
-    #global logger
-    for obj in otel_objects:
-        host = obj["resource"]["host.name"]
+    """Record each check's metrics and logs using the current collector."""
+    global _pipeline
+    with _lock:
+        for obj in otel_objects:
+            if _pipeline is None:
+                # HowRU reads api.otlpEndpoint after importing this module.
+                _pipeline = _ExportPipeline(_endpoint)
 
-        for m in obj["metrics"]:
-            metric_name = m["name"]
-            unit = m.get("unit", "")
-
-            # GAUGE
-            if "gauge" in m:
-                datapoint = m["gauge"]["dataPoints"][0]
-                value = datapoint["asDouble"]
-
-                counter = meter.create_up_down_counter(
-                    name=metric_name,
-                    unit=unit,
-                    description="Nagios gauge metric"
+            _record_metrics(_pipeline.meter, obj["metrics"], obj["resource"]["host.name"])
+            for log in obj.get("logs", []):
+                attributes = log["attributes"]
+                severity = nagios_to_otel_severity(attributes.get("plugin.status_code", 0))
+                _pipeline.log.emit(
+                    body=log["body"],
+                    severity_text=log["severityText"],
+                    severity_number=severity,
+                    attributes=attributes,
+                    timestamp=log["timeUnixNano"],
                 )
-
-                attributes = clean_attributes(datapoint["attributes"])
-                counter.add(
-                    value,
-                    attributes={"host.name": host, **attributes}
-                )
-
-            # HISTOGRAM
-            elif "histogram" in m:
-                datapoint = m["histogram"]["dataPoints"][0]
-                if "sum" not in datapoint:
-                    print (datapoint)
-                    print (f"Histogram missing 'sum': {m}")
-                    continue
-                value = datapoint["sum"]  # correct for histogram
-
-                hist = meter.create_histogram(
-                    name=metric_name,
-                    unit=unit,
-                    description="Nagios histogram metric"
-                )
-
-                attributes = clean_attributes(datapoint["attributes"])
-                hist.record(
-                    value,
-                    attributes={"host.name": host, **attributes}
-                )
-
-            else:
-                # Unknown metric type → log and skip
-                logger.warning(f"Unknown metric type for {metric_name}: {m}")
-                continue
-
-    for log in obj.get("logs", []):
-        status_code = log["attributes"].get("plugin.status_code", None)
-        if status_code is None:
-            sev = SeverityNumber.INFO
-        else:
-            sev = nagios_to_otel_severity(status_code)
-        otel_logger.emit(
-            body=log["body"],
-            severity_text=log["severityText"],
-            severity_number=sev,
-            attributes=log["attributes"],
-            timestamp=log["timeUnixNano"]
-        )
-
-#def export_otel_data(otel_objects):
-    #export_metrics_via_http(otel_objects)
-    #export_logs_via_http(otel_objects)

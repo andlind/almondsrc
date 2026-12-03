@@ -1,31 +1,24 @@
-from api.auth.keycloak_ropc import KeycloakROPC
 from api.auth.keycloak import KeycloakProvider
 from api.auth.entra import EntraIDProvider
 from api.auth.okta import OktaProvider
 from api.auth.auth0 import Auth0Provider
 from api.auth.local import LocalProvider
-from api import auth_config as config
 
 class ProviderFactory:
     @staticmethod
     def create(provider_name, redirect_enabled, config):
+        provider_name = provider_name.strip().lower()
+        if provider_name != "local" and not redirect_enabled:
+            raise ValueError("External providers require authorization-code redirect login")
         if provider_name == "keycloak":
-            if redirect_enabled:
-                return KeycloakProvider(
-                    frontend_base_url=config.PROVIDER_FRONTEND_BASE_URL,
-                    backend_base_url=config.PROVIDER_BACKEND_BASE_URL,
-                    realm=config.PROVIDER_REALM,
-                    client_id=config.PROVIDER_CLIENT_ID,
-                    client_secret=config.PROVIDER_CLIENT_SECRET,
-                    redirect_uri=config.PROVIDER_REDIRECT_URI
-                )
-            else:
-                return KeycloakROPC(
-                    token_url=config.KEYCLOAK_TOKEN_URL,
-                    userinfo_url=config.KEYCLOAK_USERINFO_URL,
-                    client_id=config.KEYCLOAK_CLIENT_ID,
-                    client_secret=config.KEYCLOAK_CLIENT_SECRET
-                )
+            return KeycloakProvider(
+                frontend_base_url=config.PROVIDER_FRONTEND_BASE_URL,
+                backend_base_url=config.PROVIDER_BACKEND_BASE_URL,
+                realm=config.PROVIDER_REALM,
+                client_id=config.PROVIDER_CLIENT_ID,
+                client_secret=config.PROVIDER_CLIENT_SECRET,
+                redirect_uri=config.PROVIDER_REDIRECT_URI,
+            )
 
         if provider_name == "entra":
             return EntraIDProvider(

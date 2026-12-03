@@ -1,25 +1,16 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
   <meta charset="UTF-8">
   <title>Monitoring Dashboard</title>
 
   <!-- Load Tailwind first -->
-  <script src="https://cdn.tailwindcss.com"></script>
+  
 
   <!-- Then apply config -->
-  <script>
-    tailwind.config = {
-      darkMode: 'class',
-      safelist: [
-        'bg-green-500',
-        'bg-red-500',
-        'bg-yellow-500',
-        'bg-blue-500'
-      ]
-    }
-  </script>
-  <!--<script src="https://cdn.tailwindcss.com"></script>-->
+  
+  <!---->
   <style>
   .fade-slide {
     opacity: 0;
@@ -34,9 +25,11 @@
     }
   }
   </style>
+{% include '_almond_ui.html' %}
 </head>
 
 <body class="bg-gray-100 dark:bg-gray-900 dark:text-gray-200 p-6 transition-colors">
+{% include '_almond_toolbar.html' %}
 {% set has_hw = false %}
 {% if data.host.system is defined %}
     {% set has_hw = (
@@ -211,7 +204,7 @@
       {% endif %}
 
       {% if data.host.system.usb %}
-      <div class="bg-white dark:bg-gray-800 shadow-md rounded-xl p-4 transition-colors fade-slidemax-h-64 overflow-auto">
+      <div class="bg-white dark:bg-gray-800 shadow-md rounded-xl p-4 transition-colors fade-slide max-h-64 overflow-auto">
         <h2 class="flex items-center gap-2 text-lg font-semibold text-gray-900 dark:text-gray-100">
           🧷  USB Devices
         </h2>
@@ -258,7 +251,7 @@
             <p class="text-sm text-gray-500 dark:text-gray-400">{{ check.pluginName }}</p>
           </div>
 
-          {% set color = 'green' if check.pluginStatus == 'OK' else 'red' %}
+          {% set color = 'green' if check.pluginStatus == 'OK' else 'yellow' if check.pluginStatus == 'WARNING' else 'red' if check.pluginStatus == 'CRITICAL' else 'blue' %}
           <span class="px-3 py-1 rounded-full text-white bg-{{ color }}-500">
             {{ check.pluginStatus }}
           </span>

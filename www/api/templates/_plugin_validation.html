@@ -1,0 +1,88 @@
+{# Include once, immediately before foot.html, in addplugin.html and testplugin.html. #}
+<script>
+(function () {
+    function initializePluginValidation() {
+        const form = document.querySelector('form[name="update_plugins"]');
+        if (!form || form.dataset.pluginValidation === 'ready') return;
+
+        const description = form.querySelector('[name="description"]');
+        const argumentsInput = form.querySelector('[name="arguments"]');
+        const pluginName = form.querySelector('[name="plugin_name"]');
+        const testFlag = form.querySelector('[name="test_plugin"]');
+        const addButton = form.querySelector('#add-monitoring-object');
+        const testButton = form.querySelector('#test-plugin-button');
+        if (!description || !argumentsInput || !addButton || !testButton || !testFlag) {
+            console.error('Plugin validation: required form controls are missing.');
+            return;
+        }
+        form.dataset.pluginValidation = 'ready';
+        description.required = true;
+        argumentsInput.required = true;
+
+        // Suggest a value on the initial page, preserving values returned after testing.
+        const previousValue = description.value.trim();
+        if (!previousValue || previousValue === '[check_yourval] Your description') {
+            const selectedPlugin = (pluginName ? pluginName.value : '').trim();
+            const basename = selectedPlugin.split(/[\\/]/).pop();
+            const index = basename
+                .replace(/\.(py|sh|pl|rb|exe)$/i, '')
+                .replace(/[^A-Za-z0-9_-]+/g, '_');
+            if (index) {
+                const words = index.replace(/[_-]+/g, ' ').trim();
+                const caption = words.charAt(0).toUpperCase() + words.slice(1);
+                description.value = '[' + index + '] ' + caption;
+            }
+        }
+
+        const message = document.createElement('p');
+        message.id = 'plugin-validation-message';
+        message.setAttribute('role', 'status');
+        message.setAttribute('aria-live', 'polite');
+        message.style.cssText = 'margin:10px 0;color:var(--ui-muted);font-size:12px;';
+        addButton.insertAdjacentElement('beforebegin', message);
+        [description, argumentsInput].forEach(function (input) {
+            const existing = input.getAttribute('aria-describedby') || '';
+            input.setAttribute('aria-describedby', (existing + ' ' + message.id).trim());
+        });
+
+        function validate() {
+            const value = description.value.trim();
+            const match = /^\[([A-Za-z0-9_-]+)\][ \t]+(\S.*)$/.exec(value);
+            let descriptionError = '';
+            if (!match) {
+                descriptionError = 'Use [index] Description. The index may contain only letters, numbers, - and _.';
+            } else if (match[1].toLowerCase() === 'check_yourval') {
+                descriptionError = 'Replace check_yourval with an index for this monitoring object.';
+            }
+            const argumentsError = argumentsInput.value.trim()
+                ? '' : 'Enter the plugin arguments.';
+
+            description.setCustomValidity(descriptionError);
+            argumentsInput.setCustomValidity(argumentsError);
+            const valid = !descriptionError && !argumentsError;
+            addButton.disabled = !valid;
+            message.textContent = [descriptionError, argumentsError].filter(Boolean).join(' ');
+            return valid;
+        }
+
+        form.addEventListener('input', validate);
+        form.addEventListener('change', validate);
+        window.addEventListener('pageshow', validate);
+        form.addEventListener('submit', function (event) {
+            if (!validate()) {
+                event.preventDefault();
+                form.reportValidity();
+                return;
+            }
+            // Preserve the existing backend flag, without leaving it stuck on True.
+            testFlag.value = event.submitter === testButton ? 'True' : 'False';
+        });
+        validate();
+    }
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', initializePluginValidation, {once: true});
+    } else {
+        initializePluginValidation();
+    }
+})();
+</script>

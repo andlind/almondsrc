@@ -1,13 +1,7 @@
 {% include 'head.html' %}
 	<p align="center"><img src="{{ logo_image }}" alt="Logo Image"></p>
 	<hr size="1">
-	<table style="margin-left:auto;margin-right:auto;border:1px solid #000000; text-align:center; " width="90%">
-	<tr style="text-align:center">
-		<td>
-			<p style="font-family: Verdana; color: #491c0f; font-size: 22px;font-weight:bold">Howru API Query Result</p>
-		</td>
-	</tr>
-	</table>
+	<header class="ui-page-heading"><div><h1>Howru API Query Result</h1></div></header>
         <div id="resultContainer">Loading...</div>
         <script>
   const aid = "{{ aid }}";  // comes in as a string
@@ -121,7 +115,7 @@
       "<p>" + url + "</p>"
 </script>
 
-	<p>&nbsp;</p>
+	
         <hr size=1>
         <p align="center"><input type="button" class="apibutton" value="<- Go back" OnClick="javascript: history.back()">
 {% include 'foot.html' %}

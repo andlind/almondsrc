@@ -1,78 +1,132 @@
+"""Authorization code flow with S256 PKCE and validated OpenID Connect identity."""
+
 import base64
 import hashlib
+import logging
 import os
+import secrets
+import time
+from urllib.parse import quote_plus, urlencode, urlsplit
+
 import requests
-from urllib.parse import quote
+from jose import JOSEError, jwt
+
 from .base import AuthProvider
 
+logger = logging.getLogger(__name__)
+HTTP_TIMEOUT = (3, 5)
+
+
 class OAuthCodeFlow(AuthProvider):
-    def __init__(self, auth_url, token_url, client_id, client_secret, redirect_uri):
-        if redirect_uri is None:
-            raise ValueError("redirect_uri can not be none.")
+    token_auth_method = "client_secret_post"
+
+    def __init__(self, auth_url, token_url, client_id, client_secret, redirect_uri, *,
+                 issuer, jwks_url):
         self.auth_url = auth_url
         self.token_url = token_url
         self.client_id = client_id
         self.client_secret = client_secret
         self.redirect_uri = redirect_uri
+        self.issuer = issuer
+        self.jwks_url = jwks_url
+        for url in (auth_url, token_url, redirect_uri, issuer, jwks_url):
+            parts = urlsplit(url or "")
+            if not parts.hostname or parts.username is not None or (
+                parts.scheme != "https"
+                and not (parts.scheme == "http" and os.environ.get("HOWRU_ALLOW_INSECURE_OIDC") == "1")
+            ):
+                raise ValueError("OIDC URLs require HTTPS")
 
     def generate_pkce(self):
-        verifier = base64.urlsafe_b64encode(os.urandom(40)).rstrip(b'=').decode()
-        challenge = base64.urlsafe_b64encode(
-            hashlib.sha256(verifier.encode()).digest()
-        ).rstrip(b'=').decode()
+        verifier = secrets.token_urlsafe(48)
+        digest = hashlib.sha256(verifier.encode("ascii")).digest()
+        challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
         return verifier, challenge
 
-    def build_auth_redirect(self, state, challenge):
-        #print("redirect_uri:", self.redirect_uri, type(self.redirect_uri))
-        return (
-            f"{self.auth_url}"
-            f"?response_type=code"
-            f"&client_id={self.client_id}"
-            f"&redirect_uri={quote(self.redirect_uri, safe='')}"
-            f"&scope={quote(self.get_scope())}"
-            f"&state={state}"
-            f"&code_challenge={challenge}"
-            f"&code_challenge_method=S256"
-        )
+    def build_auth_redirect(self, state, challenge, nonce):
+        return self.auth_url + "?" + urlencode({
+            "response_type": "code",
+            "client_id": self.client_id,
+            "redirect_uri": self.redirect_uri,
+            "scope": self.get_scope(),
+            "state": state,
+            "nonce": nonce,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        })
+
+    def _exchange(self, data):
+        auth = None
+        if self.token_auth_method == "client_secret_basic":
+            auth = (quote_plus(self.client_id), quote_plus(self.client_secret))
+        else:
+            data.update(client_id=self.client_id, client_secret=self.client_secret)
+        try:
+            response = requests.post(self.token_url, data=data, auth=auth, timeout=HTTP_TIMEOUT,
+                                     allow_redirects=False)
+            if response.status_code == 200:
+                tokens = response.json()
+                if isinstance(tokens, dict) and isinstance(tokens.get("access_token"), str):
+                    return tokens if tokens["access_token"] else None
+            logger.warning("OIDC %s exchange failed (HTTP %s)", self.name, response.status_code)
+        except (requests.RequestException, ValueError):
+            logger.warning("OIDC %s token endpoint unavailable or returned invalid data", self.name)
+        return None
 
     def authenticate(self, **kwargs):
-        code = kwargs.get("code")
-        verifier = kwargs.get("verifier")
-        data = {
+        code, verifier = kwargs.get("code"), kwargs.get("verifier")
+        if not code or not verifier:
+            return None
+        return self._exchange({
             "grant_type": "authorization_code",
             "code": code,
             "redirect_uri": self.redirect_uri,
-            "client_id": self.client_id,
-            "client_secret": self.client_secret,
-            "code_verifier": verifier
-        }
+            "code_verifier": verifier,
+        })
 
-        resp = requests.post(self.token_url, data=data)
-        if resp.status_code == 200:
-            return resp.json()
+    def refresh(self, refresh_token):
+        return self._exchange({"grant_type": "refresh_token", "refresh_token": refresh_token})
 
-        print("Token exchange failed:", resp.text)
-        return None
-
-    def refresh(self, refresh_token: str):
-        """
-        Exchange a refresh token for a new access token.
-        Works for Keycloak and any standard OIDC provider.
-        """
-        data = {
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "client_id": self.client_id,
-            "client_secret": self.client_secret,
-        }
-
-        resp = requests.post(self.token_url, data=data)
-
-        if resp.status_code != 200:
-            print("Refresh token exchange failed:", resp.text)
+    def validate_identity(self, token_data, nonce):
+        """Return claims only after signature, issuer, audience and nonce checks."""
+        try:
+            token = token_data["id_token"]
+            header = jwt.get_unverified_header(token)
+            kid = header.get("kid")
+            if header.get("alg") != "RS256" or not kid:
+                return None
+            response = requests.get(self.jwks_url, timeout=HTTP_TIMEOUT, allow_redirects=False)
+            if response.status_code != 200:
+                return None
+            keys = response.json()["keys"]
+            candidates = [
+                key for key in keys if isinstance(key, dict) and key.get("kid") == kid
+                and key.get("kty") == "RSA" and key.get("use", "sig") == "sig"
+                and key.get("alg", "RS256") == "RS256"
+            ]
+            if len(candidates) != 1:
+                return None
+            claims = jwt.decode(
+                token, candidates[0], algorithms=["RS256"], issuer=self.issuer,
+                audience=self.client_id, access_token=token_data.get("access_token"),
+                options={"require_exp": True, "require_iat": True, "require_sub": True,
+                         "require_aud": True, "require_iss": True, "leeway": 30},
+            )
+            audience = claims["aud"]
+            if (isinstance(audience, list) and len(audience) > 1 and not claims.get("azp")) or (
+                "azp" in claims and claims["azp"] != self.client_id
+            ):
+                return None
+            if (not nonce or claims.get("nonce") != nonce or not claims["sub"]
+                    or int(claims["iat"]) > time.time() + 30):
+                return None
+            return claims
+        except (JOSEError, requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
+            logger.warning("OIDC %s identity validation failed", self.name)
             return None
 
-        return resp.json()
+    def logout_url(self, redirect_to="/", id_token=None):
+        return redirect_to
 
     def get_scope(self):
-        return "openid"
+        return "openid profile"

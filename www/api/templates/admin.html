@@ -1,71 +1,73 @@
 {% include 'head.html' %}
-<div class="container">
-<img src="{{ logo_image }}" alt="Logo Image"></>
-<hr size=1">
-<p>&nbsp;</p>
-<div class="container">
-<img src="{{ logo }}" alt="Almond Logo" class="brown-frame"></p>
-<style>
-  .brown-frame {
- 	border: 6px solid #5a2e1f;
-  	padding: 10px;
-  	background-color: #fff;
-  	border-radius: 12px;
-  	box-shadow: 0 4px 12px rgba(0,0,0,0.08);
-  }
-</style>
-<p>&nbsp;</p></>
-<table class="status-table">
-<caption>SERVICE STATUS</caption>
-<tr style="border-bottom: 1px solid #cdcdcd">
-<td width="35%">Version:</td>
-<td width="65%">{{version}}</td>
-</tr>
-<tr style="border-bottom: 1px solid #cdcdcd">
-<td width="35%">Almond state:</td>
-<td width="65%">{{ almond_state[1] }}</td>
-</tr>
-<tr style="border-bottom: 1px solid #cdcdcd">
-<td width="35%">HowRU state:</td>
-<td width="65%">{{ howru_state[1] }} </td>
-</tr>
-<tr style="border-bottom: 1px solid #cdcdcd">
-<td width="35%">Status:</td>
-<td width="65%">{{ status }} </td>
-</tr>
-</table>
-<table class="status-table">
-<caption>ENVIRONMENT STATUS</caption>
-<tr style="border-bottom: 1px solid #cdcdcd">
-<td width="35%">Uptime:</td>
-<td width="65%">{{ sys_info.uptime }}</td>
-</tr>
-<tr style="border-bottom: 1px solid #cdcdcd">
-<td width="35%">Python version:</td>
-<td width="65%">{{ sys_info.python_version }}</td>
-</tr>
-<tr style="border-bottom: 1px solid #cdcdcd">
-<td width="35%">Processor:</td>
-<td width="65%">{{ sys_info.processor }} </td>
-</tr>
-<tr style="border-bottom: 1px solid #cdcdcd">
-<td width="35%">Node:</td>
-<td width="65%">{{ sys_info.node }} </td>
-</tr>
-<tr style="border-bottom: 1px solid #cdcdcd">
-<td width="35%">System:</td>
-<td width="65%">{{ sys_info.system }}</td>
-</tr>
-<tr style="border-bottom: 1px solid #cdcdcd">
-<td width="35%">Release:</td>
-<td width="65%">{{ sys_info.release }}</td>
-</tr>
-<tr style="border-bottom: 1px solid #cdcdcd">
-<td width="35%">Version:</td>
-<td width="65%">{{ sys_info.version }} </td>
-</tr>
-</table>
+{% set dash = overview if overview is defined else admin_overview_snapshot() %}
+{% include '_admin_overview_styles.html' %}
 
-<p>&nbsp;</p>
-</body>
-</html>
+<main class="ao-page" aria-labelledby="ao-title">
+  <section class="ao-health" id="ao-health" data-state="{{ dash.state }}" aria-label="Monitoring status">
+    <div class="ao-hero">
+      <div class="ao-hero-top">
+        <p class="ao-kicker"><span class="ao-brand-mark" aria-hidden="true">a</span> YOUR MONITORING, LIVE.</p>
+        <div class="ao-hero-meta"><span class="ao-version">Almond {{ version }}</span><span class="ao-live" id="ao-live"><span aria-hidden="true"></span><span id="ao-live-label">Auto-update · 5s</span></span></div>
+      </div>
+      <div class="ao-hero-main">
+        <div class="ao-hero-copy">
+          <div class="ao-status-label"><span class="ao-state-dot" aria-hidden="true"></span><span id="ao-state-label">{{ {'healthy':'All clear', 'critical':'Critical', 'warning':'Warning', 'unknown':'Unknown results', 'empty':'Waiting for data', 'unavailable':'Data unavailable'}[dash.state] }}</span></div>
+          <h1 id="ao-title" aria-live="polite" aria-atomic="true">{{ dash.headline }}</h1>
+          <p class="ao-host-line"><strong id="ao-host">{{ dash.host }}</strong> has run <strong id="ao-total">{{ dash.total }}</strong> <span id="ao-check-noun">{{ 'check' if dash.total == 1 else 'checks' }}</span>.</p>
+          <p class="ao-hero-note" id="ao-message">{{ dash.message }}</p>
+        </div>
+        <div class="ao-gauge" role="img" id="ao-gauge" aria-label="{{ dash.ok_percentage }} percent of checks OK">
+          <svg class="ao-gauge-ring" viewBox="0 0 160 160" aria-hidden="true"><circle class="ao-gauge-track" cx="80" cy="80" r="68"/><circle class="ao-gauge-progress" id="ao-gauge-progress" cx="80" cy="80" r="68" pathLength="100" stroke-dasharray="{{ dash.ok_percentage }} 100"/></svg>
+          <div class="ao-gauge-copy"><strong id="ao-percentage">{{ dash.ok_percentage }}<small>%</small></strong><span>checks OK</span></div>
+        </div>
+      </div>
+      <dl class="ao-counts" aria-label="Check results">
+        {% for state, label in [('ok','OK'),('warning','Warnings'),('critical','Criticals'),('unknown','Unknown')] %}
+        <div class="ao-count ao-count-{{ state }}"><dt><span aria-hidden="true"></span>{{ label }}</dt><dd id="ao-count-{{ state }}">{{ dash.counts[state] }}</dd></div>
+        {% endfor %}
+      </dl>
+      <div class="ao-hero-bottom"><span id="ao-result-caption">{{ 'Current check results' if dash.available else 'No current results' }}</span><span>Data written <time id="ao-data-time" datetime="{{ dash.data_modified_at or '' }}">{{ dash.data_modified_at or 'not available' }}</time></span></div>
+    </div>
+    <div class="ao-update-notice" id="ao-update-notice" role="status" hidden><span id="ao-update-message"></span><button type="button" class="ao-retry" id="ao-retry">Retry now</button><a id="ao-sign-in" href="{{ url_for('admin_page.index') }}" hidden>Sign in again →</a></div>
+    <div class="ao-attention" id="ao-attention"{% if not dash.issues %} hidden{% endif %}>
+      <div class="ao-section-bar"><div><p class="ao-eyebrow">A closer look</p><h2>Checks needing attention <span class="ao-number-pill" id="ao-issue-count">{{ dash.issue_count }}</span></h2></div><a class="ao-text-link" href="{{ url_for('admin_page.index', page='status') }}">View all checks <svg class="ao-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></a></div>
+      <ul class="ao-issues" id="ao-issues">
+        {% for issue in dash.issues %}
+        <li class="ao-issue" data-key="{{ issue.key }}" data-state="{{ issue.state }}">
+          <span class="ao-issue-state">{{ issue.status }}</span><div class="ao-issue-copy"><div class="ao-issue-heading"><a class="ao-issue-link"{% if issue.metrics_url %} href="{{ issue.metrics_url }}"{% else %} aria-disabled="true"{% endif %}>{{ issue.name }}</a><span class="ao-maintenance"{% if not issue.maintenance %} hidden{% endif %}>Maintenance</span></div><code class="ao-issue-index">{{ issue.index }}</code><p class="ao-issue-output">{{ issue.output }}</p></div><a class="ao-issue-metrics"{% if issue.metrics_url %} href="{{ issue.metrics_url }}" aria-label="Open metrics for {{ issue.name }}"{% else %} hidden{% endif %}>Metrics <svg class="ao-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></a>
+        </li>
+        {% endfor %}
+      </ul>
+    </div>
+  </section>
+
+  <section class="ao-workspace" aria-labelledby="ao-workspace-title">
+    <div class="ao-section-bar"><div><p class="ao-eyebrow">Your next move</p><h2 id="ao-workspace-title">Explore your workspace</h2></div><span class="ao-section-hint">From a signal to an answer.</span></div>
+    <div class="ao-shortcuts">
+      <a class="ao-shortcut" href="{{ url_for('admin_page.index', page='status') }}"><span class="ao-shortcut-top"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><svg class="ao-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></span><strong>Check status</strong><span>Every check. The complete picture.</span></a>
+      <a class="ao-shortcut" href="{{ url_for('admin_page.index', page='metrics') }}"><span class="ao-shortcut-top"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M8 16v-5m5 5V7m5 9v-8"/></svg><svg class="ao-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></span><strong>Explore metrics</strong><span>Follow the numbers over time.</span></a>
+      <a class="ao-shortcut" href="{{ url_for('admin_page.index', page='plugins') }}"><span class="ao-shortcut-top"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 9-9 9-9-9 9-9ZM8 12h8m-4-4v8"/></svg><svg class="ao-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></span><strong>Manage plugins</strong><span>Build and fine-tune your checks.</span></a>
+      <a class="ao-shortcut" href="{{ url_for('admin_page.index', page='docs') }}"><span class="ao-shortcut-top"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6a3 3 0 0 1 3 3v14a4 4 0 0 0-4-3H4V4Zm16 0h-4a3 3 0 0 0-3 3m0 14a4 4 0 0 1 4-3h3V4Z"/></svg><svg class="ao-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></span><strong>Documentation</strong><span>Know your tools. Go further.</span></a>
+    </div>
+  </section>
+
+  <section class="ao-foundation" aria-label="Environment and running services">
+    <article class="ao-card ao-environment"><p class="ao-eyebrow">Behind the checks</p><h2>Environment</h2><dl class="ao-details">
+      <div><dt>Node</dt><dd id="ao-env-node">{{ dash.environment.node }}</dd></div>
+      <div><dt>System</dt><dd><span id="ao-env-system">{{ dash.environment.system }}</span> <span id="ao-env-release">{{ dash.environment.release }}</span></dd></div>
+      <div><dt>Processor</dt><dd id="ao-env-processor">{{ dash.environment.processor }}</dd></div>
+      <div><dt>Python</dt><dd id="ao-env-python" title="{{ dash.environment.python_version }}">{{ dash.environment.python_version.split()[0] }}</dd></div>
+    </dl></article>
+    <article class="ao-card ao-uptime"><p class="ao-eyebrow">Always on watch</p><h2>System uptime</h2><p class="ao-uptime-value" id="ao-uptime">{{ dash.environment.uptime }}</p><p class="ao-small">Since system boot</p><time class="ao-small ao-boot-time" id="ao-boot-time" datetime="{{ dash.booted_at }}">{{ dash.booted_at }}</time></article>
+    <article class="ao-card ao-services"><p class="ao-eyebrow">Keeping things moving</p><h2>Monitoring services</h2><ul class="ao-service-list">
+      {% for service in dash.services %}
+      <li data-service="{{ service.id }}" data-state="{{ service.state }}"><span class="ao-service-dot" aria-hidden="true"></span><div><strong>{{ service.name }}</strong><span class="ao-service-detail">{{ service.detail }}</span></div><span class="ao-service-label">{{ service.label }}</span></li>
+      {% endfor %}
+    </ul><p class="ao-small">Process state on this node.</p></article>
+  </section>
+  <p class="ao-page-note"><span id="ao-connection-note">Updates automatically every 5 seconds.</span><span>Almond Monitor <span aria-hidden="true">/</span> HowRU</span></p>
+  <noscript><p class="ao-update-notice">These are the results at page load. Enable JavaScript for automatic updates.</p></noscript>
+</main>
+<script type="application/json" id="ao-initial-data">{{ dash|tojson }}</script>
+{% include '_admin_overview_script.html' %}
+{% include 'foot.html' %}

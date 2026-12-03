@@ -15,6 +15,7 @@
 
 
 
+
 am__is_gnu_make = { \
   if test -z '$(MAKELEVEL)'; then \
     false; \
@@ -87,50 +88,84 @@ NORMAL_UNINSTALL = :
 PRE_UNINSTALL = :
 POST_UNINSTALL = :
 bin_PROGRAMS = almond$(EXEEXT)
-am__append_1 = main_s.c api_s.c $(COMMON_SOURCES)
-#am__append_2 = main.c api.c $(COMMON_SOURCES) mod_kafka.c
-#am__append_3 = -I/usr/include/librdkafka
-#am__append_4 = -lrdkafka
+#am__append_1 = main_s.c api_s.c $(COMMON_SOURCES)
+am__append_2 = main.c api.c $(COMMON_SOURCES) mod_kafka.c
+am__append_3 = -I/usr/include/librdkafka
+am__append_4 = -lrdkafka
 #am__append_5 = main.c api.c  $(COMMON_SOURCES) mod_avro.c
 #am__append_6 = -I/usr/include/librdkafka -I/usr/include/avro -I/usr/include/libserdes
-#am__append_7 = -lrdkafka -lserdes -lavro
+#am__append_7 = -lserdes -lavro -lrdkafka
 subdir = .
 ACLOCAL_M4 = $(top_srcdir)/aclocal.m4
 am__aclocal_m4_deps = $(top_srcdir)/configure.ac
 am__configure_deps = $(am__aclocal_m4_deps) $(CONFIGURE_DEPENDENCIES) \
 	$(ACLOCAL_M4)
 DIST_COMMON = $(srcdir)/Makefile.am $(top_srcdir)/configure \
-	$(am__configure_deps) $(am__DIST_COMMON)
+	$(am__configure_deps) $(dist_howrulibexec_SCRIPTS) \
+	$(am__DIST_COMMON)
 am__CONFIG_DISTCLEAN_FILES = config.status config.cache config.log \
  configure.lineno config.status.lineno
 mkinstalldirs = $(install_sh) -d
 CONFIG_HEADER = config.h
 CONFIG_CLEAN_FILES =
 CONFIG_CLEAN_VPATH_FILES =
-am__installdirs = "$(DESTDIR)$(bindir)"
+am__installdirs = "$(DESTDIR)$(bindir)" "$(DESTDIR)$(howrulibexecdir)"
 PROGRAMS = $(bin_PROGRAMS)
 am__almond_SOURCES_DIST = main_s.c api_s.c plugins.c logger.c config.c \
 	collect.c jwt_validate.c alerting.c heal.c \
-	prometheus_metrics.c main.c api.c mod_kafka.c mod_avro.c
+	prometheus_metrics.c api_server.c api_server.h \
+	api_request_state.h main.c api.c mod_kafka.c mod_avro.c
 am__objects_1 = almond-plugins.$(OBJEXT) almond-logger.$(OBJEXT) \
 	almond-config.$(OBJEXT) almond-collect.$(OBJEXT) \
 	almond-jwt_validate.$(OBJEXT) almond-alerting.$(OBJEXT) \
-	almond-heal.$(OBJEXT) almond-prometheus_metrics.$(OBJEXT)
-am__objects_2 = almond-main_s.$(OBJEXT) \
-	almond-api_s.$(OBJEXT) $(am__objects_1)
-#am__objects_3 = almond-main.$(OBJEXT) \
-#	almond-api.$(OBJEXT) $(am__objects_1) \
-#	almond-mod_kafka.$(OBJEXT)
+	almond-heal.$(OBJEXT) almond-prometheus_metrics.$(OBJEXT) \
+	almond-api_server.$(OBJEXT)
+#am__objects_2 = almond-main_s.$(OBJEXT) \
+#	almond-api_s.$(OBJEXT) $(am__objects_1)
+am__objects_3 = almond-main.$(OBJEXT) \
+	almond-api.$(OBJEXT) $(am__objects_1) \
+	almond-mod_kafka.$(OBJEXT)
 #am__objects_4 = almond-main.$(OBJEXT) \
 #	almond-api.$(OBJEXT) $(am__objects_1) \
 #	almond-mod_avro.$(OBJEXT)
 am_almond_OBJECTS = $(am__objects_2) $(am__objects_3) $(am__objects_4)
 almond_OBJECTS = $(am_almond_OBJECTS)
 am__DEPENDENCIES_1 =
-almond_DEPENDENCIES = $(am__DEPENDENCIES_1) $(am__DEPENDENCIES_1) \
+almond_DEPENDENCIES = $(am__DEPENDENCIES_1) \
+	$(am__DEPENDENCIES_1) \
 	$(am__DEPENDENCIES_1)
+#almond_DEPENDENCIES = $(am__DEPENDENCIES_1) \
+#	$(am__DEPENDENCIES_1)
 almond_LINK = $(CCLD) $(almond_CFLAGS) $(CFLAGS) $(almond_LDFLAGS) \
 	$(LDFLAGS) -o $@
+am__vpath_adj_setup = srcdirstrip=`echo "$(srcdir)" | sed 's|.|.|g'`;
+am__vpath_adj = case $$p in \
+    $(srcdir)/*) f=`echo "$$p" | sed "s|^$$srcdirstrip/||"`;; \
+    *) f=$$p;; \
+  esac;
+am__strip_dir = f=`echo $$p | sed -e 's|^.*/||'`;
+am__install_max = 40
+am__nobase_strip_setup = \
+  srcdirstrip=`echo "$(srcdir)" | sed 's/[].[^$$\\*|]/\\\\&/g'`
+am__nobase_strip = \
+  for p in $$list; do echo "$$p"; done | sed -e "s|$$srcdirstrip/||"
+am__nobase_list = $(am__nobase_strip_setup); \
+  for p in $$list; do echo "$$p $$p"; done | \
+  sed "s| $$srcdirstrip/| |;"' / .*\//!s/ .*/ ./; s,\( .*\)/[^/]*$$,\1,' | \
+  $(AWK) 'BEGIN { files["."] = "" } { files[$$2] = files[$$2] " " $$1; \
+    if (++n[$$2] == $(am__install_max)) \
+      { print $$2, files[$$2]; n[$$2] = 0; files[$$2] = "" } } \
+    END { for (dir in files) print dir, files[dir] }'
+am__base_list = \
+  sed '$$!N;$$!N;$$!N;$$!N;$$!N;$$!N;$$!N;s/\n/ /g' | \
+  sed '$$!N;$$!N;$$!N;$$!N;s/\n/ /g'
+am__uninstall_files_from_dir = { \
+  test -z "$$files" \
+    || { test ! -d "$$dir" && test ! -f "$$dir" && test ! -r "$$dir"; } \
+    || { echo " ( cd '$$dir' && rm -f" $$files ")"; \
+         $(am__cd) "$$dir" && rm -f $$files; }; \
+  }
+SCRIPTS = $(dist_howrulibexec_SCRIPTS)
 AM_V_P = $(am__v_P_$(V))
 am__v_P_ = $(am__v_P_$(AM_DEFAULT_VERBOSITY))
 am__v_P_0 = false
@@ -148,8 +183,9 @@ depcomp = $(SHELL) $(top_srcdir)/depcomp
 am__maybe_remake_depfiles = depfiles
 am__depfiles_remade = ./$(DEPDIR)/almond-alerting.Po \
 	./$(DEPDIR)/almond-api.Po ./$(DEPDIR)/almond-api_s.Po \
-	./$(DEPDIR)/almond-collect.Po ./$(DEPDIR)/almond-config.Po \
-	./$(DEPDIR)/almond-heal.Po ./$(DEPDIR)/almond-jwt_validate.Po \
+	./$(DEPDIR)/almond-api_server.Po ./$(DEPDIR)/almond-collect.Po \
+	./$(DEPDIR)/almond-config.Po ./$(DEPDIR)/almond-heal.Po \
+	./$(DEPDIR)/almond-jwt_validate.Po \
 	./$(DEPDIR)/almond-logger.Po ./$(DEPDIR)/almond-main.Po \
 	./$(DEPDIR)/almond-main_s.Po ./$(DEPDIR)/almond-mod_avro.Po \
 	./$(DEPDIR)/almond-mod_kafka.Po ./$(DEPDIR)/almond-plugins.Po \
@@ -219,12 +255,12 @@ distuninstallcheck_listfiles = find . -type f -print
 am__distuninstallcheck_listfiles = $(distuninstallcheck_listfiles) \
   | sed 's|^\./|$(prefix)/|' | grep -v '$(infodir)/dir$$'
 distcleancheck_listfiles = find . -type f -print
-ACLOCAL = ${SHELL} /workspace/almond-26.3.1/missing aclocal-1.16
+ACLOCAL = ${SHELL} /workspace/almond-26.4.1/missing aclocal-1.16
 AMTAR = $${TAR-tar}
 AM_DEFAULT_VERBOSITY = 1
-AUTOCONF = ${SHELL} /workspace/almond-26.3.1/missing autoconf
-AUTOHEADER = ${SHELL} /workspace/almond-26.3.1/missing autoheader
-AUTOMAKE = ${SHELL} /workspace/almond-26.3.1/missing automake-1.16
+AUTOCONF = ${SHELL} /workspace/almond-26.4.1/missing autoconf
+AUTOHEADER = ${SHELL} /workspace/almond-26.4.1/missing autoheader
+AUTOMAKE = ${SHELL} /workspace/almond-26.4.1/missing automake-1.16
 AWK = gawk
 CC = gcc
 CCDEPMODE = depmode=gcc3
@@ -248,27 +284,31 @@ INSTALL_STRIP_PROGRAM = $(install_sh) -c -s
 JWT_LIBS = -ljwt
 LDFLAGS =  -L/usr/lib64 -L/usr/local/lib -L/usr/lib
 LIBOBJS = 
-LIBS = 
+LIBS = -lrdkafka 
 LTLIBOBJS = 
-MAKEINFO = ${SHELL} /workspace/almond-26.3.1/missing makeinfo
+MAKEINFO = ${SHELL} /workspace/almond-26.4.1/missing makeinfo
 MKDIR_P = /usr/bin/mkdir -p
 OBJEXT = o
 PACKAGE = almond
 PACKAGE_BUGREPORT = andreas.lindell@almondmonitor.com
 PACKAGE_NAME = almond
-PACKAGE_STRING = almond 26.3.1
+PACKAGE_STRING = almond 26.4.1
 PACKAGE_TARNAME = almond
 PACKAGE_URL = 
-PACKAGE_VERSION = 26.3.1
+PACKAGE_VERSION = 26.4.1
 PATH_SEPARATOR = :
+PKG_CONFIG = 
 SET_MAKE = 
 SHELL = /bin/sh
+STATIC_EXTRA_LIBS = 
+STATIC_LIBS = 
+STATIC_PACKAGES = 
 STRIP = 
-VERSION = 26.3.1
-abs_builddir = /workspace/almond-26.3.1
-abs_srcdir = /workspace/almond-26.3.1
-abs_top_builddir = /workspace/almond-26.3.1
-abs_top_srcdir = /workspace/almond-26.3.1
+VERSION = 26.4.1
+abs_builddir = /workspace/almond-26.4.1
+abs_srcdir = /workspace/almond-26.4.1
+abs_top_builddir = /workspace/almond-26.4.1
+abs_top_srcdir = /workspace/almond-26.4.1
 ac_ct_CC = gcc
 am__include = include
 am__leading_dot = .
@@ -287,7 +327,7 @@ host_alias =
 htmldir = ${docdir}
 includedir = ${prefix}/include
 infodir = ${datarootdir}/info
-install_sh = ${SHELL} /workspace/almond-26.3.1/install-sh
+install_sh = ${SHELL} /workspace/almond-26.4.1/install-sh
 libdir = ${exec_prefix}/lib
 libexecdir = ${exec_prefix}/libexec
 localedir = ${datarootdir}/locale
@@ -303,14 +343,14 @@ runstatedir = ${localstatedir}/run
 sbindir = ${exec_prefix}/sbin
 sharedstatedir = ${prefix}/com
 srcdir = .
-sysconfdir = ${prefix}/etc
+sysconfdir = /etc
 target_alias = 
 top_build_prefix = 
 top_builddir = .
 top_srcdir = .
 AUTOMAKE_OPTIONS = foreign
 almond_SOURCES = $(am__append_1) $(am__append_2) $(am__append_5)
-COMMON_SOURCES = plugins.c logger.c config.c collect.c jwt_validate.c alerting.c heal.c prometheus_metrics.c
+COMMON_SOURCES = plugins.c logger.c config.c collect.c jwt_validate.c alerting.c heal.c prometheus_metrics.c api_server.c api_server.h api_request_state.h
 AM_CPPFLAGS = -I/usr/include
 AM_LDFLAGS = -L/usr/lib64 -L/usr/local/lib -L/usr/lib
 
@@ -319,8 +359,14 @@ almond_CPPFLAGS = -I/usr/include/json_c $(am__append_3) \
 	$(am__append_6)
 almond_CFLAGS = -g -Wall -std=c99 -O0
 almond_LDFLAGS = -L/usr/lib/x86_64-linux-gnu -fstack-protector
-almond_LDADD = -lpthread -ljson-c -lcurl -lssl -lcrypto -lz -lm \
-	$(JWT_LIBS) $(am__append_4) $(am__append_7)
+almond_LDADD = -lpthread -ljson-c -lcurl -lssl \
+	-lcrypto -lz -lm $(JWT_LIBS) \
+	$(am__append_4) $(am__append_7)
+# configure puts the complete static dependency closure in LIBS.
+# Automake appends LIBS after object files and LDADD.
+#almond_LDADD = $(am__append_4) $(am__append_7)
+howrulibexecdir = /opt/almond
+dist_howrulibexec_SCRIPTS = howru-init-secrets
 all: config.h
 	$(MAKE) $(AM_MAKEFLAGS) all-am
 
@@ -420,6 +466,41 @@ clean-binPROGRAMS:
 almond$(EXEEXT): $(almond_OBJECTS) $(almond_DEPENDENCIES) $(EXTRA_almond_DEPENDENCIES) 
 	@rm -f almond$(EXEEXT)
 	$(AM_V_CCLD)$(almond_LINK) $(almond_OBJECTS) $(almond_LDADD) $(LIBS)
+install-dist_howrulibexecSCRIPTS: $(dist_howrulibexec_SCRIPTS)
+	@$(NORMAL_INSTALL)
+	@list='$(dist_howrulibexec_SCRIPTS)'; test -n "$(howrulibexecdir)" || list=; \
+	if test -n "$$list"; then \
+	  echo " $(MKDIR_P) '$(DESTDIR)$(howrulibexecdir)'"; \
+	  $(MKDIR_P) "$(DESTDIR)$(howrulibexecdir)" || exit 1; \
+	fi; \
+	for p in $$list; do \
+	  if test -f "$$p"; then d=; else d="$(srcdir)/"; fi; \
+	  if test -f "$$d$$p"; then echo "$$d$$p"; echo "$$p"; else :; fi; \
+	done | \
+	sed -e 'p;s,.*/,,;n' \
+	    -e 'h;s|.*|.|' \
+	    -e 'p;x;s,.*/,,;$(transform)' | sed 'N;N;N;s,\n, ,g' | \
+	$(AWK) 'BEGIN { files["."] = ""; dirs["."] = 1; } \
+	  { d=$$3; if (dirs[d] != 1) { print "d", d; dirs[d] = 1 } \
+	    if ($$2 == $$4) { files[d] = files[d] " " $$1; \
+	      if (++n[d] == $(am__install_max)) { \
+		print "f", d, files[d]; n[d] = 0; files[d] = "" } } \
+	    else { print "f", d "/" $$4, $$1 } } \
+	  END { for (d in files) print "f", d, files[d] }' | \
+	while read type dir files; do \
+	     if test "$$dir" = .; then dir=; else dir=/$$dir; fi; \
+	     test -z "$$files" || { \
+	       echo " $(INSTALL_SCRIPT) $$files '$(DESTDIR)$(howrulibexecdir)$$dir'"; \
+	       $(INSTALL_SCRIPT) $$files "$(DESTDIR)$(howrulibexecdir)$$dir" || exit $$?; \
+	     } \
+	; done
+
+uninstall-dist_howrulibexecSCRIPTS:
+	@$(NORMAL_UNINSTALL)
+	@list='$(dist_howrulibexec_SCRIPTS)'; test -n "$(howrulibexecdir)" || exit 0; \
+	files=`for p in $$list; do echo "$$p"; done | \
+	       sed -e 's,.*/,,;$(transform)'`; \
+	dir='$(DESTDIR)$(howrulibexecdir)'; $(am__uninstall_files_from_dir)
 
 mostlyclean-compile:
 	-rm -f *.$(OBJEXT)
@@ -430,6 +511,7 @@ distclean-compile:
 include ./$(DEPDIR)/almond-alerting.Po # am--include-marker
 include ./$(DEPDIR)/almond-api.Po # am--include-marker
 include ./$(DEPDIR)/almond-api_s.Po # am--include-marker
+include ./$(DEPDIR)/almond-api_server.Po # am--include-marker
 include ./$(DEPDIR)/almond-collect.Po # am--include-marker
 include ./$(DEPDIR)/almond-config.Po # am--include-marker
 include ./$(DEPDIR)/almond-heal.Po # am--include-marker
@@ -601,6 +683,20 @@ almond-prometheus_metrics.obj: prometheus_metrics.c
 #	$(AM_V_CC)source='prometheus_metrics.c' object='almond-prometheus_metrics.obj' libtool=no \
 #	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) \
 #	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-prometheus_metrics.obj `if test -f 'prometheus_metrics.c'; then $(CYGPATH_W) 'prometheus_metrics.c'; else $(CYGPATH_W) '$(srcdir)/prometheus_metrics.c'; fi`
+
+almond-api_server.o: api_server.c
+	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-api_server.o -MD -MP -MF $(DEPDIR)/almond-api_server.Tpo -c -o almond-api_server.o `test -f 'api_server.c' || echo '$(srcdir)/'`api_server.c
+	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-api_server.Tpo $(DEPDIR)/almond-api_server.Po
+#	$(AM_V_CC)source='api_server.c' object='almond-api_server.o' libtool=no \
+#	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) \
+#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-api_server.o `test -f 'api_server.c' || echo '$(srcdir)/'`api_server.c
+
+almond-api_server.obj: api_server.c
+	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-api_server.obj -MD -MP -MF $(DEPDIR)/almond-api_server.Tpo -c -o almond-api_server.obj `if test -f 'api_server.c'; then $(CYGPATH_W) 'api_server.c'; else $(CYGPATH_W) '$(srcdir)/api_server.c'; fi`
+	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-api_server.Tpo $(DEPDIR)/almond-api_server.Po
+#	$(AM_V_CC)source='api_server.c' object='almond-api_server.obj' libtool=no \
+#	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) \
+#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-api_server.obj `if test -f 'api_server.c'; then $(CYGPATH_W) 'api_server.c'; else $(CYGPATH_W) '$(srcdir)/api_server.c'; fi`
 
 almond-main.o: main.c
 	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-main.o -MD -MP -MF $(DEPDIR)/almond-main.Tpo -c -o almond-main.o `test -f 'main.c' || echo '$(srcdir)/'`main.c
@@ -891,9 +987,9 @@ distcleancheck: distclean
 	       exit 1; } >&2
 check-am: all-am
 check: check-am
-all-am: Makefile $(PROGRAMS) config.h
+all-am: Makefile $(PROGRAMS) $(SCRIPTS) config.h
 installdirs:
-	for dir in "$(DESTDIR)$(bindir)"; do \
+	for dir in "$(DESTDIR)$(bindir)" "$(DESTDIR)$(howrulibexecdir)"; do \
 	  test -z "$$dir" || $(MKDIR_P) "$$dir"; \
 	done
 install: install-am
@@ -935,6 +1031,7 @@ distclean: distclean-am
 		-rm -f ./$(DEPDIR)/almond-alerting.Po
 	-rm -f ./$(DEPDIR)/almond-api.Po
 	-rm -f ./$(DEPDIR)/almond-api_s.Po
+	-rm -f ./$(DEPDIR)/almond-api_server.Po
 	-rm -f ./$(DEPDIR)/almond-collect.Po
 	-rm -f ./$(DEPDIR)/almond-config.Po
 	-rm -f ./$(DEPDIR)/almond-heal.Po
@@ -968,8 +1065,9 @@ install-dvi: install-dvi-am
 
 install-dvi-am:
 
-install-exec-am: install-binPROGRAMS
-
+install-exec-am: install-binPROGRAMS install-dist_howrulibexecSCRIPTS
+	@$(NORMAL_INSTALL)
+	$(MAKE) $(AM_MAKEFLAGS) install-exec-hook
 install-html: install-html-am
 
 install-html-am:
@@ -996,6 +1094,7 @@ maintainer-clean: maintainer-clean-am
 		-rm -f ./$(DEPDIR)/almond-alerting.Po
 	-rm -f ./$(DEPDIR)/almond-api.Po
 	-rm -f ./$(DEPDIR)/almond-api_s.Po
+	-rm -f ./$(DEPDIR)/almond-api_server.Po
 	-rm -f ./$(DEPDIR)/almond-collect.Po
 	-rm -f ./$(DEPDIR)/almond-config.Po
 	-rm -f ./$(DEPDIR)/almond-heal.Po
@@ -1022,9 +1121,9 @@ ps: ps-am
 
 ps-am:
 
-uninstall-am: uninstall-binPROGRAMS
+uninstall-am: uninstall-binPROGRAMS uninstall-dist_howrulibexecSCRIPTS
 
-.MAKE: all install-am install-strip
+.MAKE: all install-am install-exec-am install-strip
 
 .PHONY: CTAGS GTAGS TAGS all all-am am--depfiles am--refresh check \
 	check-am clean clean-binPROGRAMS clean-cscope clean-generic \
@@ -1034,17 +1133,26 @@ uninstall-am: uninstall-binPROGRAMS
 	distclean-generic distclean-hdr distclean-tags distcleancheck \
 	distdir distuninstallcheck dvi dvi-am html html-am info \
 	info-am install install-am install-binPROGRAMS install-data \
-	install-data-am install-dvi install-dvi-am install-exec \
-	install-exec-am install-html install-html-am install-info \
-	install-info-am install-man install-pdf install-pdf-am \
-	install-ps install-ps-am install-strip installcheck \
-	installcheck-am installdirs maintainer-clean \
-	maintainer-clean-generic mostlyclean mostlyclean-compile \
-	mostlyclean-generic pdf pdf-am ps ps-am tags tags-am uninstall \
-	uninstall-am uninstall-binPROGRAMS
+	install-data-am install-dist_howrulibexecSCRIPTS install-dvi \
+	install-dvi-am install-exec install-exec-am install-exec-hook \
+	install-html install-html-am install-info install-info-am \
+	install-man install-pdf install-pdf-am install-ps \
+	install-ps-am install-strip installcheck installcheck-am \
+	installdirs maintainer-clean maintainer-clean-generic \
+	mostlyclean mostlyclean-compile mostlyclean-generic pdf pdf-am \
+	ps ps-am tags tags-am uninstall uninstall-am \
+	uninstall-binPROGRAMS uninstall-dist_howrulibexecSCRIPTS
 
 .PRECIOUS: Makefile
 
+
+install-exec-hook:
+	@if test -z "$(DESTDIR)"; then \
+		"$(howrulibexecdir)/howru-init-secrets" \
+			--config-dir "$(sysconfdir)/almond"; \
+	else \
+		echo "Skipping HowRU key generation during package staging"; \
+	fi
 
 # Tell versions [3.59,3.63) of GNU make to not export all variables.
 # Otherwise a system limit (for SysV at least) may be exceeded.

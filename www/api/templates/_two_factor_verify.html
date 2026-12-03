@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Verify two-factor authentication · Almond</title>
+{% include '_almond_ui.html' %}
+</head><body class="ui-auth">
+{% include '_almond_toolbar.html' %}
+<main class="content-box">
+<h1>Verify your sign-in</h1>
+<p>Enter the six-digit code from your authenticator app for <strong>{{ username }}</strong>.</p>
+<form action="{{ url_for('auth.verify_2fa') }}" method="post">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label for="token">Authentication code</label>
+<input id="token" name="token" type="text" inputmode="numeric" pattern="[0-9]{6}" minlength="6" maxlength="6" autocomplete="one-time-code" required autofocus>
+<button type="submit">Verify</button>
+</form>
+<p><a href="{{ url_for('auth.login') }}">Start another sign-in</a></p>
+</main></body></html>

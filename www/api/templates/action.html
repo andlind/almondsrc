@@ -1,13 +1,7 @@
 {% include 'head.html' %}
 	<p align="center"><img src="{{ logo_image }}" alt="Logo Image"></p>
 	<hr size="1">
-	<table style="margin-left:auto;margin-right:auto;border:1px solid #000000; text-align:center; " width="90%">
-	<tr style="text-align:center">
-		<td>
-			<p style="font-family: Verdana; color: #491c0f; font-size: 22px;font-weight:bold">Run Almond API Query</p>
-		</td>
-	</tr>
-	</table>
+	<header class="ui-page-heading"><div><h1>Run Almond API Query</h1></div></header>
 	<form name="action_api" method="post" action="/almond/admin">
 	<input type="hidden" name="action_type" value="actionapi">
 	<input type="hidden" name="action_id" value="{{ action }}">
@@ -147,5 +141,5 @@
 	</tr>
 	</table>
 	</form>
-	<p>&nbsp;</p>
+	
 {% include 'foot.html' %}

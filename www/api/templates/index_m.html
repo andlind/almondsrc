@@ -1,6 +1,8 @@
 {% extends 'base.html' %}
 
 {% block header %}
+{% include '_almond_ui.html' %}
+{% include '_almond_toolbar.html' %}
   <h1>{% block title %}Multimode{% endblock %}</h1>
 {% endblock %}
 
@@ -41,7 +43,7 @@
         <p align="center"><a href="/howru/settings/plugins">Plugin settings</a></p>
         <p align="center"><a href="/howru/settings/scheduler">Scheduler settings</a></p>
         <p align="center"><a href="/docs">Documentation</a></p>
-        <p>&nbsp;</p>
-        <p>&nbsp;</p>
-        <p align="center">HowRU &copy Andreas Lindell <a href="maito: andreas.lindell@almondmonitor.com">andreas.lindell@almondmonitor.com</a></p>
+        
+        
+        <p align="center">HowRU &copy Andreas Lindell <a href="mailto: andreas.lindell@almondmonitor.com">andreas.lindell@almondmonitor.com</a></p>
 {% endblock %}

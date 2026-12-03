@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 import secrets
+import ipaddress
 import glob
 import random
 import socket
@@ -18,7 +19,6 @@ import tempfile
 import urllib.request
 import urllib.error
 import os, os.path
-import jwt
 import copy
 import tarfile
 import requests
@@ -27,40 +27,29 @@ from urllib.parse import urlparse
 from venv import logger
 from flask import Flask, request, abort, jsonify, render_template, redirect, url_for, send_from_directory, session, make_response
 from werkzeug.datastructures import MultiDict
+from werkzeug.exceptions import NotFound, ServiceUnavailable
 from api.admin_page import beautify_json
-from api.admin_page import admin_page
+from api.admin_page import admin_page, configured_oauth_provider, oauth_redirect_configured
+from api.metrics_reader import parse_metrics_lines
+from api.proxy_metrics import resolve_metric
 from api.otel.nagios_to_otel import nagios_to_otel
 from api.otel.otel_exporter import export_otel_data
 from api.otel.otel_exporter import CollectorConnectionError, set_otlp_endpoint
 from api.auth2fa import auth_blueprint
-from api.auth.provider_instance import get_provider
-from api.login_handler import (
-    handle_oauth_login,
-    create_session,
-    set_custom_role_mapping,
-)
+from api.auth.security import require_same_origin, state_matches
+from api.auth.session_store import consume_login, get_tokens, save_login
+from api.login_handler import clear_session, create_session, handle_oauth_login
 
 MAX_ARCHIVE_SIZE = 100 * 1024 * 1024
 MAX_EXTRACTED_SIZE = 500 * 1024 * 1024
 MAX_ARCHIVE_FILES = 1000
 
 app = flask.Flask(__name__)
-app.config["DEBUG"] = True
+app.config["DEBUG"] = False
 app.config.setdefault('IS_CONTAINER', 'false')
 app.config.setdefault('AUTH_TYPE', None)
 app.config.setdefault('AUTH2FA_P', 'false')
 app.jinja_env.filters['beautify_json'] = beautify_json
-
-# Configure custom role mapping for Keycloak users
-# Maps usernames to roles since Keycloak token doesn't include roles yet
-# These correspond to the roles in the almond-api client
-set_custom_role_mapping({
-    # Use the user's UUID (sub claim) as the key
-    # testuser has UUID: 8d6a4669-9c19-4e41-aa7b-486bf571f833
-    "8d6a4669-9c19-4e41-aa7b-486bf571f833": ["admin", "almond-exec"],
-    # Add other users as needed - use their UUID or username
-    # "another-user-uuid": ["operator"],
-})
 
 app_started = False
 data = None
@@ -234,12 +223,50 @@ crit_quotes = ["I'm not fine", "I feel sick, please call the doctor", "Not good,
 
 MAX_META_READ = 64 * 1024  # read first 64 KB for metadata
 
-current_version = '26.3.1'
+current_version = '26.4.1'
 __STARTED__ = datetime.datetime.now()
 
-app.secret_key = 'BAD_SECRET_KEY'
+app.secret_key = os.environ.get('HOWRU_SECRET_KEY')
 app.register_blueprint(admin_page)
 app.register_blueprint(auth_blueprint)
+app.config['SESSION_COOKIE_SAMESITE'] = app.config.get('SESSION_COOKIE_SAMESITE') or 'Lax'
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+if os.environ.get('HOWRU_PUBLIC_ORIGIN', '').lower().startswith('https://'):
+    app.config['SESSION_COOKIE_SECURE'] = True
+
+
+@app.before_request
+def limit_remote_addr():
+    # The peer address is trusted; Host/X-Forwarded-For are client-controlled.
+    # ALLOWED_HOSTS=None is retained only for explicit programmatic opt-out/tests.
+    if ALLOWED_HOSTS is None:
+        return None
+    try:
+        address = ipaddress.ip_address(request.remote_addr or '')
+        candidates = [address]
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            candidates.append(address.ipv4_mapped)
+        for value in ALLOWED_HOSTS:
+            network = ipaddress.ip_network(value, strict=False)
+            if any(candidate.version == network.version and candidate in network
+                   for candidate in candidates):
+                return None
+    except ValueError:
+        pass
+    abort(403)
+
+
+@app.before_request
+def _initialize_auth_settings():
+    # Admin and auth routes can be the first Gunicorn request; main() is not run.
+    if app.config.get('AUTH_TYPE') is None:
+        load_conf()
+        if app.config.get('AUTH_TYPE') is None:
+            abort(503, description='Could not initialize authentication configuration.')
+    needs_session = request.blueprint in ('admin_page', 'auth') or request.endpoint in ('login', 'callback', 'logout')
+    if needs_session and (not app.secret_key or len(app.secret_key) < 32):
+        abort(503, description='Configure a persistent, random HOWRU_SECRET_KEY of at least 32 characters.')
+
 
 def file_hash(path):
     with open(path, "rb") as f:
@@ -645,12 +672,30 @@ def check_config():
         time.sleep(sleep_time)  
 
 
-def load_allowed_hosts(filename="allowed_hosts.txt"):
-    if not os.path.exists(filename):
-        print(f"⚠️ Allowed hosts file '{filename}' not found. Defaulting to allowing all hosts.")
+def load_allowed_hosts(filename=None):
+    """Load client IPs/CIDRs from a stable path, never from the current cwd."""
+    filename = filename or os.environ.get('HOWRU_ALLOWED_HOSTS_FILE')
+    if not filename:
+        filename = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'allowed_hosts.txt')
+    elif not os.path.isabs(filename):
+        filename = os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
+    try:
+        allowed = set()
+        with open(filename, encoding='utf-8') as source:
+            for number, line in enumerate(source, 1):
+                value = line.split('#', 1)[0].strip()
+                if value:
+                    try:
+                        allowed.add(str(ipaddress.ip_network(value, strict=False)))
+                    except ValueError:
+                        raise ValueError('Invalid client IP/CIDR on line %s' % number)
+        return allowed
+    except FileNotFoundError:
         return None
-    with open(filename) as f:
-        return {line.strip() for line in f if line.strip()}
+    except (OSError, ValueError, UnicodeError) as error:
+        app.logger.error('Whitelist %s could not be loaded: %s; denying requests', filename, error)
+        return set()
+
 
 ALLOWED_HOSTS = load_allowed_hosts()
 
@@ -713,7 +758,8 @@ def load_conf():
     global enable_otlp_file_watch, enable_otlp_periodic_export, otlp_export_interval
  
     config = {}
-    if os.path.isfile('/etc/almond/api.conf'):
+    have_api_conf = os.path.isfile('/etc/almond/api.conf')
+    if have_api_conf:
         with open("/etc/almond/api.conf", "r") as conf:
             for line in conf:
                 key, value = parse_line(line)
@@ -731,7 +777,6 @@ def load_conf():
     
     json_file = config.get('data.jsonFile', '/opt/almond/data/almond_monitor.json')
     data_dir = config.get('api.dataDir', '/opt/almond/data') 
-    metrics_dir = config.get('api.metricsDir', '/opt/almond/data/metrics')
     full_metrics_file_name = config.get('data.metricsFile', 'monitor.metrics')
     #enable_mods = bool(int(config.get('api.enableMods', 0)))
     raw_value = config.get('api.enableMods', 'false').strip().lower()
@@ -759,6 +804,20 @@ def load_conf():
             multi_server = False
     else:
         multi_server = False
+    metrics_dir = config.get('api.metricsDir')
+    if not metrics_dir and not multi_server:
+        metrics_dir = config.get('scheduler.storeDir')
+        if not metrics_dir and have_api_conf:
+            # api.conf can hold the web settings while almond.conf holds the agent's store path.
+            try:
+                with open('/etc/almond/almond.conf', encoding='utf-8') as scheduler_conf:
+                    for line in scheduler_conf:
+                        key, separator, value = line.partition('=')
+                        if separator and key.strip() == 'scheduler.storeDir':
+                            metrics_dir = value.strip()
+            except OSError:
+                pass
+    metrics_dir = metrics_dir or '/opt/almond/data/metrics'
     if config.get('api.multiMetrics') is not None:
         m_proxy = config.get('api.multiMetrics', '0').strip().lower()
         if m_proxy in ["1", "true", "yes", "on"]:
@@ -830,11 +889,11 @@ def load_conf():
     else:
         is_container = False
     #persistant_2fa = bool(int(config.get('api.persistant2fa',0)))
-    two_factor_auth_per = config.get('api.persistent2fa', 'false')
+    two_factor_auth_per = config.get('api.persistent2fa', 'false').strip().lower()
     if two_factor_auth_per in ["1", "true", "yes", "on"]:
         persistent_2fa = True
     else:
-        pesistent_2fa = False
+        persistent_2fa = False
     proxy_dashboard = config.get('api.showDashboard', 'true')
     if proxy_dashboard in ["0", "false", "no", "off"]:
         show_dashboard = False
@@ -877,12 +936,17 @@ def load_conf():
         ausername = config.get('api.adminuser')
     if config.get('api.adminPassword') is not None:
         apassword = config.get('api.adminpassword')
-    admin_auth_type = config.get('api.authType', 'basic')
+    admin_auth_type = config.get('api.authType', 'basic').strip().lower()
     
         
     data_file = data_dir 
     data_file = data_dir + "/" + json_file
     
+    # Apply these for Gunicorn/imported apps as well as main().
+    app.config['AUTH_TYPE'] = admin_auth_type
+    app.config['AUTH2FA_P'] = 'true' if persistent_2fa else 'false'
+    app.config['IS_CONTAINER'] = 'true' if is_container else 'false'
+    app.config['AUTH2FA_USERS_FILE'] = config.get('api.userFile', '/etc/almond/users.conf')
     return bindPort
 
 def useCertificate():
@@ -1804,14 +1868,6 @@ def receive_archive():
         if temp_path and os.path.exists(temp_path):
             os.remove(temp_path)
 
-@app.before_request
-def limit_remote_addr():
-    global ALLOWED_HOSTS
-    if ALLOWED_HOSTS is not None:
-        host = request.host.split(":")[0]
-        if host not in ALLOWED_HOSTS:
-            abort(403)
-
 @app.route('/', methods=['GET'])
 def home():
     global data
@@ -1864,65 +1920,108 @@ def home():
 
 @app.route("/login")
 def login():
-    logger.info(f"Try to login with provider '{get_provider().name}'.")
-    state = secrets.token_urlsafe(16)
-    verifier, challenge = get_provider().generate_pkce()
+    provider = configured_oauth_provider()
+    if provider is None:
+        return redirect(url_for("admin_page.index", page="login"))
 
+    state = secrets.token_urlsafe(32)
+    nonce = secrets.token_urlsafe(32)
+    verifier, challenge = provider.generate_pkce()
+    save_login(state, {"provider": provider.name, "issuer": provider.issuer,
+                       "client": provider.client_id, "verifier": verifier, "nonce": nonce,
+                       "almond_token_binding": getattr(provider, "almond_token_binding", None)})
     session["oauth_state"] = state
-    session["pkce_verifier"] = verifier
+    response = redirect(provider.build_auth_redirect(state, challenge, nonce))
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
-    redirect_url = get_provider().build_auth_redirect(state, challenge)
-    return redirect(redirect_url)
 
 @app.route("/callback")
 def callback():
     code = request.args.get("code")
     state = request.args.get("state")
+    if not code or not state_matches(session.get("oauth_state"), state):
+        return "Invalid or expired login. Sign in again.", 400
+    session.pop("oauth_state", None)
+    transaction = consume_login(state)
+    provider = configured_oauth_provider()
+    binding = getattr(provider, "almond_token_binding", None)
+    if (not transaction or provider is None
+            or (transaction["provider"], transaction["issuer"], transaction["client"])
+            != (provider.name, provider.issuer, provider.client_id)
+            or transaction.get("almond_token_binding") != binding):
+        return "Invalid or expired login. Sign in again.", 400
 
-    if state != session.get("oauth_state"):
-        logger.warning(f"Received invalid state from provider '{get_provider().name}'.")
-        return "Invalid state", 400
-
-    verifier = session.get("pkce_verifier")
-
-    token_data = get_provider().authenticate(code=code, verifier=verifier)
+    token_data = provider.authenticate(code=code, verifier=transaction["verifier"])
     if not token_data:
-        logger.warning(f"Could not get token data from provider '{get_provider().name}'.")
-        return "Token exchange failed", 400
-
-    # Store tokens for later token refresh
-    session["tokens"] = {
-        "access_token": token_data["access_token"],
-        "refresh_token": token_data.get("refresh_token"),
-        "id_token": token_data.get("id_token"),
+        return "Token exchange failed. Sign in again.", 400
+    user = handle_oauth_login(provider, token_data, transaction["nonce"])
+    if user is None:
+        return "Provider identity could not be verified.", 400
+    tokens = {
+        key: token_data[key] for key in ("access_token", "refresh_token", "id_token", "expires_in")
+        if key in token_data
     }
+    if binding is not None:
+        tokens["almond_token_binding"] = binding
+    create_session(user, tokens)
+    endpoint = "auth.verify_2fa" if session.get("pending_2fa") else "admin_page.index"
+    response = redirect(url_for(endpoint))
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
-    # Use the cleaner login handler to process OAuth login and extract roles
-    user_session = handle_oauth_login(get_provider(), token_data, get_provider().name)
-    if not user_session:
-        logger.warning(f"Failed to process login from '{get_provider().name}'")
-        return "Failed to process login", 400
-
-    create_session(user_session, session["tokens"])
-    logger.info(f"User {user_session['username']} logged in via {get_provider().name}. Roles: {user_session.get('roles', [])}")
-
-    return redirect("/almond/admin")
 
 @app.route("/logged_out")
 def logged_out():
-        return "You have been logged out."
+    return "You have been logged out."
 
-@app.route("/logout")
-def logout(username=None):
-    #print("LOGOUT ROUTE HIT")
+
+@app.route("/logout", methods=["GET", "POST"])
+def logout():
+    if request.method == "GET":
+        response = make_response(render_template("_howru_logout.html"))
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    require_same_origin()
     user = session.get("user") or {}
-    if username is None:
-        username = user.get("username", "unknown")
-    id_token = user.get("id_token") if user else None
-    url = get_provider().logout_url(redirect_to="http://localhost:8015/almond/admin", id_token=id_token)
-    session.clear()
-    logger.info(f"User {username} logged out")
-    return redirect(url)
+    pending = session.get("pending_2fa")
+    tokens = None
+    try:
+        if user.get("source") == "external":
+            tokens = get_tokens()
+        if pending:
+            from api.auth2fa import _database
+            with _database() as db:
+                db.execute("DELETE FROM challenges WHERE id = ?", (pending,))
+    except ServiceUnavailable:
+        logger.warning("Could not read the previous session during logout.")
+    finally:
+        try:
+            clear_session()
+        except ServiceUnavailable:
+            logger.warning("Cleared the browser cookie. Could not revoke the server-side session.")
+    destination = url_for("logged_out")
+    if user.get("source") != "external" and not oauth_redirect_configured():
+        if str(app.config.get("AUTH_TYPE", "")).lower() == "2fa":
+            destination = url_for("auth.login")
+        else:
+            destination = url_for("admin_page.index", page="login")
+    if tokens:
+        try:
+            provider = configured_oauth_provider()
+            if provider is not None and provider.name == user.get("provider"):
+                public_origin = os.environ.get("HOWRU_PUBLIC_ORIGIN") or request.host_url
+                destination = provider.logout_url(
+                    redirect_to=public_origin.rstrip("/") + destination,
+                    id_token=tokens.get("id_token"),
+                )
+        except (ValueError, RuntimeError, ServiceUnavailable):
+            logger.warning("Remote logout unavailable. The HowRU session was cleared.")
+    response = redirect(destination, code=303)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
 
 @app.route('/docs', methods=['GET'])
 def documentation():
@@ -2356,7 +2455,9 @@ def api_howareyou(response=True):
                            }
                     }
                     ]
-
+                    if not any(keyword in request.path for keyword in ("howru", "howareyou")):
+                        for item in result:
+                            item.pop("answer", None)  # Safely removes the key if it exists
                     if (response):
                         return jsonify(result)
                     else:
@@ -2406,6 +2507,8 @@ def api_howareyou(response=True):
                             'unknown': unknown
                         }
                     }
+            if not any(keyword in request.path for keyword in ("howru", "howareyou")):
+                server.pop("answer", None)
             results["server"].append(server)
         else:
             for serv in data.get('server', []):
@@ -2446,7 +2549,8 @@ def api_howareyou(response=True):
                        }
                    }
                ]
-
+               if not any(keyword in request.path for keyword in ("howru", "howareyou")):
+                   server[0].pop("answer", None)
                results["server"].append(server);
                ok = 0
                warn = 0
@@ -2486,6 +2590,8 @@ def api_howareyou(response=True):
                 }  
             }
         ]
+        if not any(keyword in request.path for keyword in ("howru", "howareyou")):
+            results[0].pop("answer", None)  # Safely removes the key if it exists
     if (response):
         return jsonify(results)
     else:
@@ -2973,13 +3079,13 @@ def api_show_plugin(search=0, id=-1):
                     name_field = i.get('name', '')
                     if (search == 0):
                         if ((id_count == id) or (name and name == plugin_name) or (index_name and index_name == name_field)):
-                            results.append(i)
+                            results.append({**i, "server": this_server})
                             break
                     else:
                         if (name and (name.lower() in name_field.lower() or name.lower() in plugin_name.lower())) or (index_name and index_name.lower() in name_field.lower()):
-                            results.append(i)
+                            results.append({**i, "server": this_server})
                         elif (id_count == id):
-                            results.append(i)
+                            results.append({**i, "server": this_server})
                             break
                     id_count += 1
         #for x in data['server']:
@@ -3023,6 +3129,9 @@ def api_show_plugin(search=0, id=-1):
                 }
             results.append(info)
             return jsonify(results)
+        results.sort(
+            key=lambda item: item.get("server", "").casefold()
+        )
         return jsonify(results)
 
     # else
@@ -3441,51 +3550,80 @@ def api_show_scheduler_settings():
 
 @app.route('/howru/metrics', methods=['GET'])
 def api_show_metric_lists():
-    global metrics_dir
-    global full_metrics_file_name
-    global logger
-    logger.info("Running api_show_metric_lists")
-    full_filename = '/static/howru.png'
-    metrics_list = []
-    #onlyfiles = [f for f in os.listdir(metrics_dir) if os.path.isfile(join(metrics_dir, f))]
-    for f in os.listdir(metrics_dir):
-        if (f == full_metrics_file_name):
-            f = "Current metrics"
-        metrics_list.append(f)
-    metrics_list.sort()
+    """Whitelist-only metrics selector; no login/session state is accessed."""
     if not enable_gui:
-        return render_template("403.html")
-    else:
-        return render_template("metrics.html", user_image = full_filename, metrics_list=metrics_list)
+        abort(403)
+    base = os.path.realpath(metrics_dir)
+    metrics_list = []
+    if os.path.isdir(base):
+        for name in sorted(os.listdir(base)):
+            path = os.path.realpath(os.path.join(base, name))
+            if os.path.commonpath([base, path]) == base and os.path.isfile(path):
+                metrics_list.append('Current metrics' if name == full_metrics_file_name else name)
+    return render_template('metrics.html', user_image='/static/howru.png', metrics_list=metrics_list)
+
 
 @app.route('/howru/show_metrics', methods=['GET'])
 def api_show_metrics():
-    global metrics_dir, full_metrics_file_name
-    global logger
-    metric_selection = ''
-    file_name = ''
-    return_list = []
-    logger.info("Running api_show_metrics")
+    selection = request.args.get('metric')
+    if not selection or selection == '-1':
+        return redirect(url_for('api_show_metric_lists', host=request.args.get('host')))
+    return redirect(url_for('proxy_view_metrics', file_name=selection, host=request.args.get('host')))
+
+
+def _resolve_public_metric(file_name):
+    host = request.args.get('host')
+    try:
+        # Exact filenames and explicit proxy hosts work without a local status file.
+        return resolve_metric(metrics_dir, file_name, full_metrics_file_name, host)
+    except NotFound:
+        if host or multi_server or file_name == 'Current metrics':
+            raise
+        # The local status snapshot names the host used by the scheduler's
+        # history files. Read the configured file without changing working directory
+        # or consulting a filename supplied by the request.
+        try:
+            with open(data_file, encoding='utf-8') as source:
+                snapshot = json.load(source)
+        except (OSError, ValueError):
+            snapshot = None
+        host_info = snapshot.get('host') if isinstance(snapshot, dict) else None
+        hostname = host_info.get('name') if isinstance(host_info, dict) else None
+        if not isinstance(hostname, str) or not hostname or any(c in hostname for c in ('/', '\\', '\0')):
+            raise
+        return resolve_metric(metrics_dir, file_name, full_metrics_file_name, hostname)
+
+
+@app.route('/howru/metrics/view/<file_name>', methods=['GET'])
+def proxy_view_metrics(file_name):
     if not enable_gui:
-        return render_template("403.html")
-    if 'metric' in request.args:
-        metric_selection = request.args['metric']
-        if metric_selection == '-1':
-            return redirect(url_for('api_show_metric_lists'))
-        else:
-            file_name = metrics_dir + '/' +  metric_selection
-            if metric_selection == 'Current metrics':
-                file_name = metrics_dir + '/' + full_metrics_file_name
-            with open(file_name) as f:
-                return_list = f.readlines()
-                if not metric_selection == 'Current metrics':
-                    return_list.reverse()
-                f.close()
-    else:
-        #Error: no metric selection
-        return redirect(url_for('api_show_metric_lists'))
-    #return jsonify(return_list)
-    return render_template("show_metrics.html", b_lines=return_list)
+        abort(403)
+    actual_name, _ = _resolve_public_metric(file_name)
+    is_monitor = actual_name.endswith(full_metrics_file_name)
+    return render_template(
+        'metrics_an.html', file=file_name, user_image='/static/howru.png',
+        is_monitor=is_monitor, metrics_public=True,
+        metrics_data_url=url_for('proxy_get_metrics', file_name=actual_name),
+        metrics_back_url=url_for('api_show_metric_lists', host=request.args.get('host')),
+    )
+
+
+@app.route('/howru/metrics/get/<file_name>', methods=['GET'])
+def proxy_get_metrics(file_name):
+    if not enable_gui:
+        abort(403)
+    actual_name, path = _resolve_public_metric(file_name)
+    try:
+        with open(path, encoding='utf-8', errors='replace') as source:
+            lines = source.readlines()
+    except OSError:
+        app.logger.exception('Could not read proxy metric file')
+        return jsonify(error='Could not read metric file'), 500
+    if not actual_name.endswith(full_metrics_file_name):
+        lines.reverse()
+    data, error, status = parse_metrics_lines(lines, actual_name.endswith(full_metrics_file_name))
+    return jsonify({'error': error} if error else data), status
+
 
 @app.route('/monitoring/status', methods=['GET'])
 @app.route('/howru/monitoring/status', methods=['GET'])

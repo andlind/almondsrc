@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+
+# Load and export both keys.
+set -a
+. /etc/almond/howru-secrets.env
+set +a
+
+exec /usr/bin/python3 -m gunicorn \
+    --bind 0.0.0.0:80 \
+    --chdir=/opt/almond/www/api \
+    --log-file /var/log/almond/gunicorn.log \
+    --log-level info \
+    wsgi:app
