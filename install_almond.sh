@@ -57,7 +57,7 @@ make
 sudo make install
 
 echo "Deploying config files"
-for f in plugins.conf almond.conf memalloc.conf aliases.conf; do
+for f in plugins.conf almond.conf memalloc.conf aliases.conf howru-secrets.env; do
   sudo cp "conf/$f" /etc/almond/
 done
 

@@ -1,420 +1,377 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#define HASH_NONFATAL_OOM 1
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include <stdbool.h>
-#include <assert.h>
-#include <errno.h>
-#include <limits.h>
-#include <stdint.h>
-#ifdef __linux__
-#include <malloc.h>
-#endif
-#include <sys/types.h>
+#include <sys/stat.h>
 #include <json-c/json.h>
-#include "data.h"
-#include "collect.h"
+#include "uthash.h"
 #include "plugins.h"
+#include "collect.h"
 #include "heal.h"
+#include "logger.h"
 #include "main.h"
 
-#define STATUS_SIZE 2
+typedef struct {
+    PluginItem **items;
+    PluginItem *by_name;
+    struct json_object *labels;
+    int count;
+} PluginSet;
 
-/* Helper utilities */
-static char *safe_strdup(const char *s) {
-    if (!s) return NULL;
-    size_t n = strlen(s) + 1;
-    char *d = malloc(n);
-    if (!d) {
-        perror("safe_strdup");
-        errno = ENOMEM;
-        return NULL;
-    }
-    memcpy(d, s, n);
-    return d;
+extern char *pluginDir;
+extern volatile sig_atomic_t is_stopping;
+int check_plugin_exists(const char *directory, const char *command);
+
+static void free_item(PluginItem *item)
+{
+    free(item->name);
+    free(item->description);
+    free(item->command);
+    free(item->output.retString);
+    free(item);
 }
 
-static void free_plugin_item(PluginItem *it, int free_retstring) {
-    if (!it) return;
-    if (it->name) free(it->name);
-    if (it->description) free(it->description);
-    if (it->command) free(it->command);
-    if (free_retstring && it->output.retString) free(it->output.retString);
-    free(it);
+static void free_set(PluginSet *set)
+{
+    PluginItem *item, *next;
+    HASH_ITER(hh, set->by_name, item, next) {
+        HASH_DEL(set->by_name, item);
+        free_item(item);
+    }
+    free(set->items);
+    json_object_put(set->labels);
+    *set = (PluginSet){0};
 }
 
-/* Extract the base command (existing) */
-static char *extract_base_command(const char *cmd) {
-    if (!cmd) return NULL;
-
-    char *space = strchr(cmd, ' ');
-    size_t len = space ? (size_t)(space - cmd) : strlen(cmd);
-   
-    char *base = malloc(len + 1);
-    if (!base) return NULL;
-
-    strncpy(base, cmd, len);
-    base[len] = '\0';
-    return base;
+static char *trim_declaration(char *text)
+{
+    while (isspace((unsigned char)*text))
+        ++text;
+    size_t length = strlen(text);
+    while (length && isspace((unsigned char)text[length - 1]))
+        text[--length] = '\0';
+    return text;
 }
 
-/* Parse in place. The caller owns the getline() buffer; all retained fields
- * are copied before that buffer is reused or freed. */
-static PluginItem *parse_declaration_line(char *buf) {
-    if (!buf) return NULL;
-
-    // Skip comments and short lines
-    if (buf[0] == '#' || strlen(buf) < 5) return NULL;
-
-    // Strip newline
-    buf[strcspn(buf, "\n")] = '\0';
-
-    // Find [name]…;…;…;…
-    char *start = strchr(buf, '[');
-    char *end   = strchr(buf, ']');
-    if (!start || !end || end <= start) return NULL;
-    *end = '\0';
-    char *name = start + 1;
-
-    // Split remainder by ';'
-    char *rest = end + 1;
-    while (*rest == ' ') rest++;
-    char *description = strtok(rest, ";");
-    char *command     = strtok(NULL, ";");
-    char *active_str  = strtok(NULL, ";");
-    char *interval_str= strtok(NULL, ";");
-    if (!description || !command || !active_str || !interval_str) return NULL;
-    char *json_start = strchr(interval_str, '{');
-    if (json_start) {
-    	*json_start = '\0';
-    }
-
-    PluginItem *item = calloc(1, sizeof *item);
-    if (!item) {
-        perror("calloc PluginItem");
-        errno = ENOMEM;
-        return NULL;
-    }
-
-    item->name        = safe_strdup(name);
-    item->description = safe_strdup(description);
-    item->command     = safe_strdup(command);
-    item->active      = atoi(active_str);
-    item->interval    = atoi(interval_str);
-    item->touched     = false;
-    if (!item->name || !item->description || !item->command) {
-        free_plugin_item(item, 1);
-        errno = ENOMEM;
-        return NULL;
-    }
-    return item;
+static void declaration_error(const char *path, size_t line, const char *reason)
+{
+    char message[512];
+    snprintf(message, sizeof message, "%s:%zu: %s", path, line, reason);
+    writeLog(message, LOG_ERROR, 0);
 }
 
-static PluginItem **load_declarations(const char *path, int *out_count) {
-    FILE *f = fopen(path, "r");
-    if (!f) {
-        perror("Failed to open plugin declaration file");
+static struct json_object *parse_labels(const char *text)
+{
+    if (!*text)
+        return json_object_new_string("none");
+    size_t length = strlen(text);
+    if (*text != '{' || length >= INT_MAX)
         return NULL;
-    }
 
-    PluginItem **list = NULL;
-    size_t cap = 0, n = 0;
-    char *line = NULL;
-    size_t line_capacity = 0;
-
-    for (;;) {
-        errno = 0;
-        if (getline(&line, &line_capacity, f) < 0) {
-            if (ferror(f) || errno != 0) {
-                perror("getline in load_declarations");
-                goto fail;
-            }
-            break;
-        }
-        errno = 0;
-        PluginItem *item = parse_declaration_line(line);
-        if (!item) {
-            if (errno == ENOMEM) goto fail;
-            continue;
-        }
-
-        if (n >= INT_MAX) {
-            free_plugin_item(item, 1);
-            errno = EOVERFLOW;
-            perror("Too many plugin declarations");
-            goto fail;
-        }
-
-        if (n + 1 > cap) {
-            size_t new_cap = cap ? cap * 2 : 16;
-            if (new_cap < cap || new_cap > SIZE_MAX / sizeof *list) {
-                free_plugin_item(item, 1);
-                errno = EOVERFLOW;
-                perror("Plugin list allocation overflow");
-                goto fail;
-            }
-            PluginItem **tmp = realloc(list, new_cap * sizeof *list);
-            if (!tmp) {
-                perror("realloc in load_declarations");
-                free_plugin_item(item, 1);
-                goto fail;
-            }
-            list = tmp;
-            cap = new_cap;
-        }
-        list[n++] = item;
-    }
-
-    free(line);
-    fclose(f);
-    *out_count = (int)n;
-    return list;
-
-fail:
-    free(line);
-    for (size_t i = 0; i < n; ++i) free_plugin_item(list[i], 1);
-    free(list);
-    fclose(f);
+    struct json_tokener *parser = json_tokener_new();
+    if (!parser)
+        return NULL;
+    json_tokener_set_flags(parser, JSON_TOKENER_STRICT);
+    struct json_object *labels = json_tokener_parse_ex(parser, text, (int)length + 1);
+    bool valid = json_tokener_get_error(parser) == json_tokener_success &&
+                 json_object_is_type(labels, json_type_object);
+    json_tokener_free(parser);
+    if (valid)
+        return labels;
+    json_object_put(labels);
     return NULL;
 }
 
-void load_plugins() {
-    int new_count = 0;
-    PluginItem **new_list = load_declarations(pluginDeclarationFile, &new_count);
-    if (!new_list) return;
-
-    /* Initialize before publishing anything to the hash or replacing globals. */
-    for (int index = 0; index < new_count; ++index) {
-        PluginItem *item = new_list[index];
-
-        item->id = index;
-
-        item->lastRunTimestamp[0]    = '\0';
-        item->nextRunTimestamp[0]    = '\0';
-        item->lastChangeTimestamp[0] = '\0';
-        strcpy(item->statusChanged, "0");
-        item->nextRun = 0;
-
-        item->output.retCode     = 0;
-        item->output.prevRetCode = 0;
-        item->output.retString   = safe_strdup("");
-        if (!item->output.retString) {
-            for (int j = 0; j < new_count; ++j) free_plugin_item(new_list[j], 1);
-            free(new_list);
-            return;
-        }
-
-        item->touched = true;
-    }
-
-    for (int index = 0; index < new_count; ++index) {
-        PluginItem *item = new_list[index];
-        HASH_ADD_KEYPTR(hh, g_plugin_map, item->name, strlen(item->name), item);
-    }
-
-    free(g_plugins);
-    g_plugins      = new_list;
-    g_plugin_count = new_count;
-    decCount       = new_count;
-    if (enableCollector) {
-	 plugin_labels = read_labels(pluginDeclarationFile);
-	 //struct json_object *json = read_labels("/etc/almond/plugins.conf");
-    }
+static bool add_field(struct json_object *object, const char *key, struct json_object *value)
+{
+    if (!value)
+        return false;
+    if (object && json_object_object_add(object, key, value) == 0)
+        return true;
+    json_object_put(value);
+    return false;
 }
 
-int init_plugins() {
-	printf("Initiate plugins\n");
-	load_plugins();
-	if (!g_plugins) {
-		return 1;
-	}
-	printf("Loaded %d plugins\n", g_plugin_count);
-        for (int i = 0; i < g_plugin_count; i++) {
-            /* optionally: debug print
-            printf("  [%d] name=%s cmd=\"%s\"\n",
-                    i,
-                    g_plugins[i]->name,
-                    g_plugins[i]->command);
-            */
-            //runPlugin(i);
-        }
-	return 0;
+static bool append_labels(PluginSet *set, const PluginItem *item, const char *text)
+{
+    struct json_object *entry = json_object_new_object();
+    if (!entry || !add_field(entry, "id", json_object_new_int(item->id)) ||
+        !add_field(entry, "service", json_object_new_string(item->name)) ||
+        !add_field(entry, "labels", parse_labels(text)) ||
+        json_object_array_add(set->labels, entry) != 0) {
+        json_object_put(entry);
+        return false;
+    }
+    return true;
 }
 
-void update_plugins(void) {
-    heal_set_reload_in_progress(true);
-    // 1) Load new config declarations
-    int newCount = 0;
-    PluginItem **decls = load_declarations(pluginDeclarationFile, &newCount);
-    if (!decls) {
-        heal_set_reload_in_progress(false);
-        return;
+static const char *add_declaration(PluginSet *set, char *line, bool check_executable)
+{
+    if (set->count == MAX_PLUGINS)
+        return "Too many plugin declarations.";
+
+    char *end = strchr(line, ']');
+    if (*line != '[' || !end || end == line + 1)
+        return "Expected a nonempty [service_name].";
+    *end = '\0';
+    char *name = line + 1;
+    if (strchr(name, '['))
+        return "Invalid service name.";
+
+    char *fields[4];
+    char *cursor = end + 1;
+    for (size_t i = 0; i < 3; ++i) {
+        char *separator = strchr(cursor, ';');
+        if (!separator)
+            return "Expected description;command;active;interval.";
+        *separator = '\0';
+        fields[i] = trim_declaration(cursor);
+        cursor = separator + 1;
     }
-    if (newCount <= 0) {
-        free(decls);
-        heal_set_reload_in_progress(false);
-        return;
+    fields[3] = trim_declaration(cursor);
+    if (!*fields[0] || !*fields[1])
+        return "Description and command are required.";
+    if (strcmp(fields[2], "0") != 0 && strcmp(fields[2], "1") != 0)
+        return "Active must be 0 or 1.";
+
+    char *remaining;
+    errno = 0;
+    long interval = strtol(fields[3], &remaining, 10);
+    if (remaining == fields[3] || errno == ERANGE || interval <= 0 || interval > INT_MAX / 60)
+        return "Expected a positive interval in minutes.";
+    char *labels = trim_declaration(remaining);
+    if (*labels && *labels != '{')
+        return "Expected a JSON object after the interval.";
+
+    PluginItem *existing;
+    HASH_FIND_STR(set->by_name, name, existing);
+    if (existing)
+        return "Duplicate service name.";
+
+    bool active = fields[2][0] == '1';
+    if (check_executable && active && !check_plugin_exists(pluginDir, fields[1]))
+        return "Active plugin is missing or is not executable.";
+
+    PluginItem *item = calloc(1, sizeof *item);
+    if (!item)
+        return "Could not allocate plugin declaration.";
+    item->id = set->count;
+    item->name = strdup(name);
+    item->description = strdup(fields[0]);
+    item->command = strdup(fields[1]);
+    item->output.retString = strdup("");
+    if (!item->name || !item->description || !item->command || !item->output.retString) {
+        free_item(item);
+        return "Could not allocate plugin fields.";
+    }
+    item->active = active;
+    item->interval = (int)interval;
+    item->touched = true;
+    item->statusChanged[0] = '0';
+    item->output.retCode = 3;
+    item->output.prevRetCode = 3;
+
+    if (!append_labels(set, item, labels)) {
+        free_item(item);
+        return "Invalid labels JSON or failure allocating labels.";
+    }
+    HASH_ADD_KEYPTR(hh, set->by_name, item->name, strlen(item->name), item);
+    if (!item->hh.tbl) {
+        free_item(item);
+        return "Could not allocate the plugin name index.";
+    }
+    set->items[set->count++] = item;
+    return NULL;
+}
+
+static int read_declarations(const char *path, bool check_executable, PluginSet *set)
+{
+    FILE *file = path ? fopen(path, "re") : NULL;
+    if (!file) {
+        declaration_error(path ? path : "plugins.conf", 0, "Could not open plugin declarations.");
+        return -1;
     }
 
-    // 2) Steal the old array and count
-    PluginItem **old_plugs = g_plugins;
-    size_t       oldCount  = decCount;
-
-    // 3) Allocate and immediately swap in the new g_plugins[]
-    PluginItem **new_array = calloc((size_t)newCount, sizeof *new_array);
-    if (!new_array) {
-        perror("calloc new g_plugins");
-        // roll back; g_plugins was untouched
-        for (int i = 0; i < newCount; ++i) free_plugin_item(decls[i], 1);
-        free(decls);
-        heal_set_reload_in_progress(false);
-        return;
+    struct stat before, after;
+    if (fstat(fileno(file), &before) != 0) {
+        fclose(file);
+        declaration_error(path, 0, "Could not read plugin file metadata.");
+        return -1;
     }
-    g_plugins   = new_array;
-    decCount    = newCount;
 
-    // 4) Mark all old items untouched
-    for (size_t j = 0; j < oldCount; ++j) {
-        if (old_plugs && old_plugs[j]) {
-            old_plugs[j]->touched = false;
+    char *buffer = NULL;
+    size_t capacity = 0;
+    size_t line = 0;
+    const char *error = NULL;
+    set->items = calloc(MAX_PLUGINS, sizeof *set->items);
+    set->labels = json_object_new_array();
+    if (!set->items || !set->labels)
+        error = "Could not allocate the new plugin set.";
+
+    while (!error) {
+        errno = 0;
+        ssize_t length = getline(&buffer, &capacity, file);
+        if (length < 0) {
+            if (ferror(file) || errno)
+                error = "Could not read plugin declarations.";
+            break;
         }
-    }
-
-    // 5) Diff/merge in file order
-    for (int i = 0; i < newCount; ++i) {
-        PluginItem *cfg    = decls[i];
-        cfg->id            = i;  // enforce file-order id
-        bool reused        = false;
-        char *new_bc       = extract_base_command(cfg->command);
-
-        // Try to match an old plugin by name + base_command
-        for (size_t j = 0; j < oldCount; ++j) {
-            PluginItem *old = old_plugs ? old_plugs[j] : NULL;
-            if (!old)
-                continue;
-
-            if (strcmp(old->name, cfg->name) == 0) {
-                char *old_bc = extract_base_command(old->command);
-                if (old_bc && new_bc && strcmp(old_bc, new_bc) == 0) {
-                    // Reuse runtime fields + output
-                    cfg->nextRun = old->nextRun;
-
-                    // Copy timestamps (ensure termination)
-                    strncpy(cfg->lastRunTimestamp,    old->lastRunTimestamp,    TIMESTAMP_SIZE);
-                    cfg->lastRunTimestamp[TIMESTAMP_SIZE - 1] = '\0';
-                    strncpy(cfg->nextRunTimestamp,    old->nextRunTimestamp,    TIMESTAMP_SIZE);
-                    cfg->nextRunTimestamp[TIMESTAMP_SIZE - 1] = '\0';
-                    strncpy(cfg->lastChangeTimestamp, old->lastChangeTimestamp, TIMESTAMP_SIZE);
-                    cfg->lastChangeTimestamp[TIMESTAMP_SIZE - 1] = '\0';
-
-                    // Copy statusChanged
-                    memcpy(cfg->statusChanged, old->statusChanged, STATUS_SIZE);
-
-                    // Transfer PluginOutput ownership
-                    cfg->output = old->output;
-                    old->output.retString = NULL; // disown to avoid double-free
-
-                    cfg->alert_last_sent_state = old->alert_last_sent_state;
-                    cfg->alert_state_initialized = old->alert_state_initialized;
-                    cfg->alert_slack_sent = old->alert_slack_sent;
-                    cfg->alert_email_sent = old->alert_email_sent;
-                    cfg->heal_attempted = old->heal_attempted;
-
-                    cfg->touched = true;
-                    reused       = true;
-
-                    // Replace in hash: remove old before adding cfg
-                    HASH_DEL(g_plugin_map, old);
-
-                    // Free old struct (fields we did NOT transfer)
-                    free_plugin_item(old, 0); // retString was transferred (disowned above)
-
-                    // Mark slot as consumed (Step 6 won't see it)
-                    old_plugs[j] = NULL;
-                }
-                free(old_bc);
-                break;
-            }
+        ++line;
+        if (memchr(buffer, '\0', (size_t)length)) {
+            error = "Unexpected NUL byte.";
+            break;
         }
+        char *text = trim_declaration(buffer);
+        if (*text && *text != '#')
+            error = add_declaration(set, text, check_executable);
+    }
+    free(buffer);
+    if (!error && (fstat(fileno(file), &after) != 0 ||
+                   before.st_size != after.st_size ||
+                   before.st_mtim.tv_sec != after.st_mtim.tv_sec ||
+                   before.st_mtim.tv_nsec != after.st_mtim.tv_nsec))
+        error = "Plugin file changed while being read.";
+    if (fclose(file) != 0 && !error)
+        error = "Could not close plugin declarations.";
+    if (error) {
+        declaration_error(path, line, error);
+        free_set(set);
+        return -1;
+    }
+    if (set->count == 0) {
+        free(set->items);
+        set->items = NULL;
+    } else {
+        PluginItem **items = realloc(set->items, (size_t)set->count * sizeof *set->items);
+        if (items)
+            set->items = items;
+    }
+    return 0;
+}
 
-	// Add the cfg (both new and reused) to the hash
-        HASH_ADD_KEYPTR(hh, g_plugin_map, cfg->name, strlen(cfg->name), cfg);
+static bool same_executable(const char *left, const char *right)
+{
+    size_t length = strcspn(left, " \t");
+    return length == strcspn(right, " \t") && memcmp(left, right, length) == 0;
+}
 
-        // Install in the new array
-        g_plugins[i] = cfg;
-	
-	// Brand-new plugin ?~G~R initialize and run once
-        if (!reused) {
-            cfg->nextRun                 = 0;
-            cfg->lastRunTimestamp[0]     = '\0';
-            cfg->nextRunTimestamp[0]     = '\0';
-            cfg->lastChangeTimestamp[0]  = '\0';
-            strcpy(cfg->statusChanged, "0");
+static void preserve_result(PluginItem *item, PluginItem *old)
+{
+    free(item->output.retString);
+    item->output = old->output;
+    old->output.retString = NULL;
+    item->nextRun = old->nextRun;
+    memcpy(item->lastRunTimestamp, old->lastRunTimestamp, sizeof item->lastRunTimestamp);
+    memcpy(item->nextRunTimestamp, old->nextRunTimestamp, sizeof item->nextRunTimestamp);
+    memcpy(item->lastChangeTimestamp, old->lastChangeTimestamp, sizeof item->lastChangeTimestamp);
+    memcpy(item->statusChanged, old->statusChanged, sizeof item->statusChanged);
+    memcpy(item->statusChangedAt, old->statusChangedAt, sizeof item->statusChangedAt);
+    item->statusInitialized = old->statusInitialized;
+    item->statusChangedValue = old->statusChangedValue;
+    item->statusChangedAtEpoch = old->statusChangedAtEpoch;
+    item->statusDuration = old->statusDuration;
+    memcpy(item->history, old->history, sizeof item->history);
+    item->historyCount = old->historyCount;
+    item->alert_last_sent_state = old->alert_last_sent_state;
+    item->alert_state_initialized = old->alert_state_initialized;
+    item->alert_slack_sent = old->alert_slack_sent;
+    item->alert_email_sent = old->alert_email_sent;
+    item->alert_ilert_sent = old->alert_ilert_sent;
+    item->alert_prometheus_sent = old->alert_prometheus_sent;
+    item->alert_pagerduty_sent = old->alert_pagerduty_sent;
+    item->alert_opsgenie_sent = old->alert_opsgenie_sent;
+    item->heal_attempted = old->heal_attempted;
+}
 
-            run_plugin(cfg);
-        }
-        free(new_bc);
+static int replace_plugins(bool preserve_state, bool initial_load)
+{
+    PluginSet next = {0};
+    if (read_declarations(pluginDeclarationFile, true, &next) != 0)
+        return -1;
+
+    bool run_now[MAX_PLUGINS] = {false};
+    PluginSet previous = {g_plugins, g_plugin_map, plugin_labels, g_plugin_count};
+    if (!initial_load)
+        heal_invalidate_checks();
+    for (int i = 0; i < next.count; ++i) {
+        PluginItem *item = next.items[i];
+        PluginItem *old = NULL;
+        if (preserve_state)
+            HASH_FIND_STR(previous.by_name, item->name, old);
+        if (old && same_executable(item->command, old->command))
+            preserve_result(item, old);
+        else
+            run_now[i] = !initial_load && item->active;
     }
 
-    // 6) Teardown truly removed or renamed plugins
-    if (old_plugs) {
-        for (size_t j = 0; j < oldCount; ++j) {
-            PluginItem *old = old_plugs[j];
-            if (!old)
-                continue;
+    g_plugins = next.items;
+    g_plugin_map = next.by_name;
+    plugin_labels = next.labels;
+    g_plugin_count = decCount = next.count;
+    free_set(&previous);
 
-            // Remove from hash first
-            HASH_DEL(g_plugin_map, old);
-
-            // Free old plugin entirely
-            free_plugin_item(old, 1);
-        }
-        free(old_plugs);
+    for (int i = 0; i < next.count && !is_stopping; ++i) {
+        if (run_now[i])
+            run_plugin(next.items[i]);
     }
+    return 0;
+}
 
-    // 7) Cleanup
-    g_plugin_count = decCount;
-    free(decls);       // decls holds pointers now owned by g_plugins (or freed above)
+int init_plugins(void)
+{
+    return replace_plugins(false, true);
+}
 
-    // 8) Update labels
-    if (plugin_labels) {
-    	json_object_put(plugin_labels);   // free old tree
-    }
-    plugin_labels = read_labels(pluginDeclarationFile);  // load new tree
-    if (timeScheduler) {
-        rescheduleChecks();
-    }
-#ifdef __linux__
-    malloc_trim(0);
-#endif
-    heal_set_reload_in_progress(false);
+int reload_plugins(bool preserve_state)
+{
+    return replace_plugins(preserve_state, false);
+}
+
+int validate_plugin_declarations(const char *path, int *count)
+{
+    PluginSet set = {0};
+    int result = read_declarations(path, true, &set);
+    if (result == 0 && count)
+        *count = set.count;
+    free_set(&set);
+    return result;
+}
+
+struct json_object *read_labels(const char *path)
+{
+    PluginSet set = {0};
+    if (read_declarations(path, false, &set) != 0)
+        return NULL;
+    struct json_object *labels = set.labels;
+    set.labels = NULL;
+    free_set(&set);
+    return labels;
 }
 
 void destroy_plugins(void)
 {
-    PluginItem *item;
-    PluginItem *tmp;
-
-    HASH_ITER(hh, g_plugin_map, item, tmp) {
-        HASH_DEL(g_plugin_map, item);
-        free(item->name);
-        free(item->description);
-        free(item->command);
-        free(item->output.retString);
-        free(item);
-    }
-
-    g_plugin_map = NULL;
-    free(g_plugins);
+    PluginSet set = {g_plugins, g_plugin_map, plugin_labels, g_plugin_count};
     g_plugins = NULL;
-    g_plugin_count = 0;
+    g_plugin_map = NULL;
+    plugin_labels = NULL;
+    g_plugin_count = decCount = 0;
+    free_set(&set);
 }
 
-PluginItem *getPluginItem(size_t index) {
-    if (index < g_plugin_count)
-         return g_plugins[index];
-    return NULL;
+size_t getPluginCount(void)
+{
+    return (size_t)g_plugin_count;
+}
+
+PluginItem *getPluginItem(size_t index)
+{
+    return index < getPluginCount() ? g_plugins[index] : NULL;
 }

@@ -3,7 +3,7 @@ AUTOMAKE_OPTIONS = foreign
 bin_PROGRAMS = almond
 
 almond_SOURCES =
-COMMON_SOURCES = plugins.c logger.c config.c collect.c jwt_validate.c alerting.c heal.c prometheus_metrics.c
+COMMON_SOURCES = plugins.c logger.c config.c collect.c jwt_validate.c alerting.c heal.c prometheus_metrics.c api_server.c api_server.h api_request_state.h
 
 AM_CPPFLAGS = -I/usr/include
 AM_LDFLAGS = -L/usr/lib64 -L/usr/local/lib -L/usr/lib
@@ -40,3 +40,13 @@ if !STATIC_BUILD
 endif
 endif
 
+howrulibexecdir = /opt/almond
+dist_howrulibexec_SCRIPTS = howru-init-secrets
+
+install-exec-hook:
+	@if test -z "$(DESTDIR)"; then \
+		"$(howrulibexecdir)/howru-init-secrets" \
+			--config-dir "$(sysconfdir)/almond"; \
+	else \
+		echo "Skipping HowRU key generation during package staging"; \
+	fi

@@ -5,85 +5,18 @@ Separates concerns: authentication, role extraction, and session management
 """
 
 from functools import wraps
-from jose import jwt
-from flask import session, abort
+from flask import session, abort, current_app, g
+from api.auth.session_store import discard_tokens, get_tokens, save_tokens
 import logging
 
 logger = logging.getLogger(__name__)
 
-# Optional: Custom role mapping for providers that don't include roles in token
-# Format: {"username": ["role1", "role2"], ...}
-# Only used if no roles are found in the token
-CUSTOM_ROLE_MAPPING = {}
-
-def set_custom_role_mapping(mapping):
-    """
-    Set custom username-to-roles mapping for providers without role support.
-    
-    Example:
-        set_custom_role_mapping({
-            "admin_user": ["admin"],
-            "operator_user": ["operator", "viewer"],
-            "viewer_user": ["viewer"],
-        })
-    """
-    global CUSTOM_ROLE_MAPPING
-    CUSTOM_ROLE_MAPPING = mapping
-    logger.info(f"Custom role mapping configured for {len(mapping)} users")
+SESSION_VERSION = 2
 
 
 # ============================================================================
 # ROLE MANAGEMENT
 # ============================================================================
-
-def extract_roles_from_token(access_token):
-    """
-    Extract all roles (realm + client roles) from a JWT access token.
-    
-    Args:
-        access_token (str): JWT access token from OAuth provider
-        
-    Returns:
-        list: List of role names, or empty list if token is invalid
-    """
-    try:
-        decoded = jwt.get_unverified_claims(access_token)
-        roles = set()
-
-        logger.debug(f"[extract_roles] Full token claims keys: {decoded.keys()}")
-        
-        # Realm roles (Keycloak realm-level roles)
-        realm_roles = decoded.get("realm_access", {}).get("roles", [])
-        logger.debug(f"[extract_roles] Realm roles: {realm_roles}")
-        roles.update(realm_roles)
-
-        # Client roles (application-specific roles)
-        resource_access = decoded.get("resource_access", {})
-        logger.debug(f"[extract_roles] Resource access clients: {resource_access.keys()}")
-        for client, data in resource_access.items():
-            client_roles = data.get("roles", [])
-            logger.debug(f"[extract_roles] Client '{client}' roles: {client_roles}")
-            roles.update(client_roles)
-
-        # Check for alternate role claim names (some providers use different names)
-        if not roles:
-            # Check direct "roles" claim
-            if "roles" in decoded:
-                roles.update(decoded.get("roles", []))
-                logger.debug(f"[extract_roles] Found direct 'roles' claim: {decoded['roles']}")
-            
-            # Check "groups" claim
-            if "groups" in decoded:
-                roles.update(decoded.get("groups", []))
-                logger.debug(f"[extract_roles] Found 'groups' claim: {decoded['groups']}")
-
-        logger.debug(f"[extract_roles] Final extracted roles: {sorted(list(roles))}")
-        return sorted(list(roles))
-    except Exception as e:
-        logger.warning(f"[extract_roles] Failed to extract roles from token: {e}")
-        logger.debug(f"[extract_roles] Error details: {type(e).__name__}: {e}", exc_info=True)
-        return []
-
 
 def user_has_role(required_role):
     """
@@ -137,133 +70,44 @@ def is_admin(user_dict):
         bool: True if user is admin
     """
     roles = user_dict.get("roles", [])
-    return "admin" in roles or "realm_admin" in roles
+    return isinstance(roles, list) and ("admin" in roles or (
+        user_dict.get("provider", "local") == "local" and "realm_admin" in roles
+    ))
 
 
 # ============================================================================
 # AUTHENTICATION LOGIC
 # ============================================================================
 
-def handle_oauth_login(provider, token_data, provider_name):
-    """
-    Handle OAuth/external provider login and create session.
-    
-    Args:
-        provider: Auth provider instance
-        token_data (dict): Token response from provider
-        provider_name (str): Name of the auth provider (keycloak, entra, okta, etc.)
-        
-    Returns:
-        dict: User session dictionary or None if login failed
-    """
-    if not token_data:
-        logger.warning(f"No token data from provider '{provider_name}'")
+def handle_oauth_login(provider, token_data, nonce):
+    """Build a HowRU identity only from the provider's verified ID token."""
+    claims = provider.validate_identity(token_data, nonce)
+    if claims is None:
         return None
 
-    try:
-        access_token = token_data.get("access_token")
-        id_token = token_data.get("id_token")
-        roles = token_data.get("roles") or []
+    roles = claims.get(getattr(provider, "roles_claim", "roles"), [])
+    roles = set(role for role in roles if isinstance(role, str)) if isinstance(roles, list) else set()
+    if provider.name == "keycloak":
+        # Keycloak realm roles and roles for other clients are not HowRU roles.
+        clients = claims.get("resource_access")
+        client = clients.get(provider.client_id) if isinstance(clients, dict) else None
+        client_roles = client.get("roles", []) if isinstance(client, dict) else []
+        roles = {role for role in client_roles if isinstance(role, str)} if isinstance(client_roles, list) else set()
+    # External mappings are keyed by (issuer, subject), not display name.
+    mapping = getattr(provider, "role_mapping", {})
+    mapped = mapping.get((claims["iss"], claims["sub"]), [])
+    if isinstance(mapped, (list, tuple, set)):
+        roles.update(role for role in mapped if isinstance(role, str))
 
-        logger.debug(f"[{provider_name}] Token data keys: {token_data.keys()}")
-        logger.debug(f"[{provider_name}] Has access_token: {bool(access_token)}")
-        logger.debug(f"[{provider_name}] Has id_token: {bool(id_token)}")
-        logger.debug(f"[{provider_name}] Initial roles from token_data: {roles}")
-        
-        # Log access token structure
-        if access_token:
-            try:
-                access_token_claims = jwt.get_unverified_claims(access_token)
-                logger.debug(f"[{provider_name}] Access token keys: {access_token_claims.keys()}")
-                logger.debug(f"[{provider_name}] Access token claims: {access_token_claims}")
-            except Exception as e:
-                logger.warning(f"[{provider_name}] Failed to parse access token: {e}")
-
-        # Extract user info from userinfo endpoint if available
-        userinfo = {}
-        if hasattr(provider, 'get_userinfo') and access_token:
-            try:
-                userinfo = provider.get_userinfo(access_token) or {}
-                logger.debug(f"[{provider_name}] Userinfo retrieved from endpoint")
-                logger.debug(f"[{provider_name}] Userinfo keys: {userinfo.keys()}")
-            except NotImplementedError:
-                logger.debug(f"[{provider_name}] Userinfo endpoint not implemented, will use token claims")
-            except Exception as e:
-                logger.warning(f"[{provider_name}] Failed to get userinfo: {e}")
-        
-        # Extract claims from ID token
-        id_token_claims = {}
-        if id_token:
-            try:
-                id_token_claims = jwt.get_unverified_claims(id_token)
-                logger.debug(f"[{provider_name}] ID token claims extracted")
-                logger.debug(f"[{provider_name}] ID token keys: {id_token_claims.keys()}")
-                logger.debug(f"[{provider_name}] ID token claims: {id_token_claims}")
-            except Exception as e:
-                logger.warning(f"[{provider_name}] Failed to extract ID token claims: {e}")
-        
-        # Try to extract username from various sources (priority order)
-        username = (
-            token_data.get("username") or
-            userinfo.get("preferred_username") or
-            id_token_claims.get("preferred_username") or
-            userinfo.get("email") or
-            id_token_claims.get("email") or
-            userinfo.get("name") or
-            id_token_claims.get("name") or
-            userinfo.get("sub") or
-            id_token_claims.get("sub")
-        )
-
-        if not username:
-            logger.error(
-                f"[{provider_name}] Could not determine username. "
-                f"Token: username={token_data.get('username')}, "
-                f"Userinfo: preferred_username={userinfo.get('preferred_username')}, email={userinfo.get('email')}, "
-                f"ID Token: preferred_username={id_token_claims.get('preferred_username')}, email={id_token_claims.get('email')}, sub={id_token_claims.get('sub')}"
-            )
-            return None
-
-        # Extract roles from access token or id token
-        if not roles and access_token:
-            roles = extract_roles_from_token(access_token)
-        if not roles and id_token:
-            roles = extract_roles_from_token(id_token)
-
-        logger.debug(f"[{provider_name}] Extracted roles after claim parsing: {roles}")
-        
-        # If no roles found in token, try custom mapping
-        if not roles and username in CUSTOM_ROLE_MAPPING:
-            roles = CUSTOM_ROLE_MAPPING[username]
-            logger.info(f"[{provider_name}] Assigned custom roles for user '{username}': {roles}")
-
-        # Local provider fallback support
-        if not roles and provider_name == "local":
-            roles = ["admin"]
-            logger.info(f"[{provider_name}] Assigned default local role to '{username}'")
-
-        if not roles and provider_name != "local":
-            logger.warning(
-                f"[{provider_name}] No roles found in token or custom mapping for '{username}'. "
-                f"Keycloak must be configured to include roles in the token. "
-                f"See KEYCLOAK_ROLE_CONFIGURATION.md for setup."
-            )
-
-        user_session = {
-            "username": username,
-            "provider": provider_name,
-            "source": "external",
-            "roles": roles,
-            "id_token": id_token,
-            "access_token": access_token,
-        }
-
-        logger.info(f"User '{username}' logged in via {provider_name}. Roles: {roles}")
-        return user_session
-
-    except Exception as e:
-        logger.error(f"[{provider_name}] Error processing OAuth login: {type(e).__name__}: {e}", exc_info=True)
-        return None
+    username = claims.get("preferred_username") or claims.get("email") or claims["sub"]
+    return {
+        "username": username if isinstance(username, str) else claims["sub"],
+        "provider": provider.name,
+        "source": "external",
+        "roles": sorted(roles),
+        "issuer": claims["iss"],
+        "subject": claims["sub"],
+    }
 
 
 def handle_local_login(username, roles=None):
@@ -291,41 +135,61 @@ def handle_local_login(username, roles=None):
     return user_session
 
 
-def create_session(user_dict, tokens_dict=None):
-    """
-    Create Flask session for authenticated user.
-    
-    Args:
-        user_dict (dict): User information dictionary
-        tokens_dict (dict, optional): OAuth tokens (access_token, refresh_token, id_token)
-    """
-    session["login"] = "true"
-    session["user"] = user_dict
-    
-    if tokens_dict:
-        session["tokens"] = tokens_dict
+def create_session(user_dict, tokens_dict=None, *, two_factor_verified=False):
+    """Stage a first-factor login, or activate a verified/basic session."""
+    if str(current_app.config.get("AUTH_TYPE", "")).lower() == "2fa" and not two_factor_verified:
+        discard_tokens()
+        from api.auth2fa import begin_two_factor_login
+        return begin_two_factor_login(user_dict, tokens_dict)
 
-    logger.debug(f"Session created for user '{user_dict.get('username')}'")
+    discard_tokens()
+    token_id = save_tokens(user_dict["provider"], tokens_dict) if tokens_dict else None
+    session.clear()
+    session["login"] = "true"
+    session["howru_auth_version"] = SESSION_VERSION
+    session["user"] = user_dict
+    if token_id:
+        session["oauth_session_id"] = token_id
+    if two_factor_verified:
+        session["authenticated"] = True
+        session["two_factor_user"] = user_dict["username"]
+        session["two_factor_provider"] = user_dict.get("provider", "local")
+    logger.debug("Session created for user %r", user_dict.get("username"))
+    return True
 
 
 def clear_session():
     """Clear user session."""
     username = session.get("user", {}).get("username", "unknown")
-    session.pop("login", None)
-    session.pop("user", None)
-    session.pop("tokens", None)
-    session.clear()
+    try:
+        discard_tokens()
+    finally:
+        session.clear()
     logger.info(f"Session cleared for user '{username}'")
 
 
 def is_logged_in():
-    """
-    Check if a user is currently logged in.
-    
-    Returns:
-        bool: True if user has valid session
-    """
-    return session.get("login") == "true" and "user" in session
+    """Require a matching second-factor proof whenever application 2FA is on."""
+    user = session.get("user")
+    if (session.get("login") != "true" or session.get("howru_auth_version") != SESSION_VERSION
+            or not isinstance(user, dict)):
+        return False
+    if user.get("provider", "local") != "local":
+        session_id = session.get("oauth_session_id")
+        if not session_id:
+            return False
+        if getattr(g, "howru_checked_session", None) != session_id:
+            g.howru_session_available = get_tokens() is not None
+            g.howru_checked_session = session_id
+        if not g.howru_session_available:
+            return False
+    if str(current_app.config.get("AUTH_TYPE", "")).lower() == "2fa":
+        return (
+            session.get("authenticated") is True
+            and session.get("two_factor_user") == user.get("username")
+            and session.get("two_factor_provider") == user.get("provider", "local")
+        )
+    return True
 
 
 def get_current_user():

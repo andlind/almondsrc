@@ -88,7 +88,6 @@
 extern SSL_CTX *ctx;
 extern SSL *ssl;
 extern bool enableCollector;
-extern char *server_message;
 extern char *client_message;
 extern char *almondCertificate;
 extern char *almondKey;
@@ -99,7 +98,6 @@ extern char *hosts_allowed[MAX_HOSTS];
 extern int hosts_allowed_count;
 extern int push_port;
 extern int push_interval;
-extern unsigned int total_threads_run;
 
 // Function declarations
 void apiMonitorItem(int, int);
@@ -112,18 +110,18 @@ void apiDryRun(int);
 void apiRunPlugin(int, int);
 void runPluginArgs(int, int, int);
 void apiRunAndRead(int, int);
-void apiGetMetrics();
-void apiReadAll();
-void apiGetHostName();
+void apiGetMetrics(void);
+void apiReadAll(void);
+void apiReadFile(char *, int);
+void apiGetHostName(void);
 void apiGetVars(int);
-void apiCheckPluginConf();
-void apiReloadConfigHard();
-void apiReloadConfigSoft();
-void apiReload();
-void apiShowVersion();
+void apiCheckPluginConf(void);
+void apiReloadConfigHard(void);
+void apiReloadConfigSoft(void);
+void apiReload(void);
+void apiShowVersion(void);
 void apiShowStatus(bool);
-void apiShowPluginStatus();
+void apiShowPluginStatus(void);
 void apiGetInventory(int);
-int createSocket(int);
 
 #endif // API_H

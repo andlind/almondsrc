@@ -1,6 +1,7 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 body {
@@ -102,8 +103,10 @@ hr {
   margin-top: 20px;
 }
 </style>
+{% include '_almond_ui.html' %}
 </head>
-<body style="background-color: #491c0f;">
+<body class="ui-auth">
+{% include '_almond_toolbar.html' %}
 <p align="center"><img src=" {{ logon_image }} " alt=" Logon image"></p>
 <div class="content-box">
   <h1>🔐 Enable Two-Factor Authentication</h1>

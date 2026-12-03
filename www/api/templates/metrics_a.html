@@ -1,10 +1,13 @@
 {% include 'head.html' %}	
 <p align="center"><img src="{{ user_image }}" alt="User Image"></p>
 <hr size="1">
-<h1 align="center">Available metrics</h1>
-
+<h1 style="display: flex !important;
+           justify-content: center !important;
+           width: 100% !important;">
+    Available metrics
+</h1>
 <form id="metricSelectionForm" onsubmit="event.preventDefault(); navigateToMetric();">
-    <table style="margin-left:auto; margin-right:auto; border: 1px solid green; text-align:center;" width="75%">
+    <table class="styled-table compact-selection-table">
         <tr style="text-align:center">
             <td style="padding: 15px;">
                 <select id="metricSelect" name="metric" style="width: 300px;" required>
@@ -39,9 +42,10 @@ function navigateToMetric() {
     const queryString = urlParams.toString() ? `?${urlParams.toString()}` : '';
 
     // Redirect to the clean route path
-    window.location.href = `/almond/admin/metrics/${encodeURIComponent(selectedMetric)}${queryString}`;
+    const base = {{ url_for('admin_page.view_metrics', file_name='__METRIC__')|tojson }};
+    window.location.href = `${base.replace('__METRIC__', encodeURIComponent(selectedMetric))}${queryString}`;
 }
 </script>
 
-<p>&nbsp;</p>
+
 {% include 'foot.html' %}

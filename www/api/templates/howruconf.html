@@ -17,13 +17,7 @@
 </script>
 <p align="center"><img src="{{ user_image }}" alt="User Image"></p>
 <hr size="1">
-<table style="margin-left:auto;margin-right:auto;border:1px solid #000000; text-align:center; " width="90%">
-	<tr style="text-align:center">
-        <td>
-        <p style="font-family: Verdana; font-size: 22px; color: #491c0f; font-weight:bold">API configuration</p>
-        </td>
-        </tr>
-</table>
+<header class="ui-page-heading"><div><h1>API configuration</h1></div></header>
 <p align="center" style="font-family: Verdana; font-size: 14px; font-weight: bold"> {{ info }}</p>
 <form name="update_plugins" method="post" action="/almond/admin">
 	<input type="hidden" name="action_type" value="api">
@@ -58,5 +52,5 @@
 <script language="javascript">document.write('<a href="' + document.referrer + '">Go back</a>');
 </script>
 </p>
-<p>&nbsp;</p>
+
 {% include 'foot.html' %}

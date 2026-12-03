@@ -1,9 +1,13 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta charset="utf-8">
     <title>HowRU</title>
+{% include '_almond_ui.html' %}
 </head>
 <body>
+{% include '_almond_toolbar.html' %}
 	<p align="center"><img src="{{ user_image }}" alt="User Image"></p>
 	<p align="center" style="font-family: Vedana; font-size: 14px; font-weight: bold">HowRU is running on this server</p>
 	<hr size="1">
@@ -20,8 +24,8 @@
 	<p align="center"><a href="/howru/settings/plugins">Plugin settings</a></p>
 	<p align="center"><a href="/howru/settings/scheduler">Scheduler settings</a></p>
 	<p align="center"><a href="/docs">Documentation</a></p>
-	<p>&nbsp;</p>
-	<p>&nbsp;</p>
-	<p align="center">HowRU &copy Andreas Lindell <a href="maito: andreas.lindell@almondmonitor.com">andreas.lindell@almondmonitor.com</a></p>
+	
+	
+	<p align="center">HowRU &copy Andreas Lindell <a href="mailto: andreas.lindell@almondmonitor.com">andreas.lindell@almondmonitor.com</a></p>
 </body>
 </html>

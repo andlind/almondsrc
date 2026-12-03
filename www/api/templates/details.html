@@ -7,6 +7,8 @@
 {% endfor %}
 <html lang="en">
 <head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta charset="utf-8">
     <title>HowRU Details</title>
     <meta http-equiv="refresh" content="60">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet">
@@ -142,15 +144,21 @@
         .status-critical { color: #dc3545; font-weight: 600; }
         .status-unknown { color: #fd7e14; font-weight: 600; }
     </style>
+{% include '_almond_ui.html' %}
 </head>
 <body>
+{% include '_almond_toolbar.html' %}
     <div class="header-section">
         <div class="theme-container">
             <button class="toggle-btn">Toggle Theme</button>
         </div>
         <div class="header-title">
             <img src="{{ user_image }}" alt="User Image" class="logo">
-            <h1>{{ server }}</h1>
+	    <h1 style="display: flex !important;
+                justify-content: center !important;
+                width: 100% !important;">
+               {{ server }} 
+            </h1>
         </div>
         <div class="header-spacer"></div>
     </div>
@@ -166,7 +174,7 @@
                 <th>Status</th>
                 <th>Last run</th>
                 <th>Plugin output</th>
-                <th align="right">
+                <th class="labels-toggle-cell">
                     <label>
                         <input type="checkbox" id="toggle-labels"
                             {% if not ns.has_labels %} disabled{% endif %}>
@@ -190,7 +198,7 @@
         {% for obj in monitoring %}
             <tr>
                 <!--<td>{{ obj['pluginName'] }}-->
-                <td><a href="{{ url_for('admin_page.view_metrics', file_name=obj['name'], host=request.args.get('name')) }}"> {{ obj['pluginName'] }} </a>
+                <td><a href="{{ url_for('proxy_view_metrics', file_name=obj['name'], host=request.args.get('name')) }}">{{ obj['pluginName'] }}</a>
                      {% if obj.labels is mapping %}
                          <br>
                          {% for key, value in obj.labels.items() %}
@@ -214,7 +222,7 @@
         </tbody>
     </table>
 
-    <div class="mt-3">
+    <div class="mt-3" style="text-align: center !important;">
         <a href="/howru/settings/plugins">Plugin settings</a> |
         <a href="/howru/settings/scheduler">Scheduler settings</a> |
         <a href="/docs">Documentation</a>

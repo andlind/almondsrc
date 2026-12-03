@@ -7,13 +7,9 @@
 {% endfor %}
 <p align="center"><img src="{{ user_image }}" alt="User Image"></p>
         <hr size="1">
-	    <table style="margin-left:auto;margin-right:auto;border:1px solid #000000; text-align:center; " width="90%">
-            <tr style="text-align:center">
-                <td>
-                        <p style="font-family: Verdana; color: #491c0f; font-size: 22px;font-weight:bold">{{ server }}</p>
-                </td>
-            </tr>
-	    </table>
+            <header class="ui-page-heading" style="justify-content: center !important; align-items: center !important;">
+    		<h1 style="text-align: center !important;">{{ server }}</h1>
+	    </header>
 	    <table class="styled-table" width="90%">
 	    <thead>
 		    <tr>
@@ -21,7 +17,7 @@
 			    <th>Status</th>
 			    <th>Last run</th>
 			    <th>Plugin output</th>
-                            <th align="right">
+                            <th class="labels-toggle-cell">
                             <label>
                                 <input type="checkbox" id="toggle-labels"
                                     {% if not ns.has_labels %} disabled{% endif %}>
@@ -85,6 +81,6 @@
 	<script language="javascript">document.write('<a href="' + document.referrer + '">Go back</a>');
 	</script>
 	</p>
-         <p>&nbsp;</p>
+         
 {% include 'foot.html' %}
 

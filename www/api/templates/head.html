@@ -1,5 +1,8 @@
-<html>
+<!DOCTYPE html>
+<html lang="en">
 <head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta charset="utf-8">
 <title>Almond admin</title>
 <style>
 body {font-family: Arial, Helvetica, sans-serif;}
@@ -432,28 +435,41 @@ span.psw {
       	white-space: pre-wrap;
 }
 </style>
+{% include '_almond_ui.html' %}
 </head>
-<body>
+<body class="almond-admin">
+<a class="ui-skip" href="#ui-content">Skip to content</a>
+<aside class="ui-sidebar" aria-label="Administration navigation">
+<a class="ui-wordmark" href="/almond/admin"><span class="ui-mark" aria-hidden="true">a</span> almond</a>
+<p class="ui-nav-label">Workspace</p>
 <nav class="top-nav">
-  <a href="/almond/admin">Home</a>
-  <a href="/almond/admin?page=status">Status</a>
-  <a href="/almond/admin?page=metrics">Metrics</a>
-  <a href="/almond/admin?page=plugins">Plugins</a>
-  <a href="/almond/admin?page=api">API</a>
-  <a href="/almond/admin?page=almond">Almond</a>
-  <a href="/almond/admin?page=howru">Howru</a>
-  <a href="/almond/admin?page=logs">Logs</a>
-  <a href="/almond/admin?page=docs">Documentation</a>
+  <a href="/almond/admin"><span class="ui-nav-icon" aria-hidden="true">◫</span>Home</a>
+  <a href="/almond/admin?page=status"><span class="ui-nav-icon" aria-hidden="true">◉</span>Status</a>
+  <a href="/almond/admin?page=metrics"><span class="ui-nav-icon" aria-hidden="true">▥</span>Metrics</a>
+  <a href="/almond/admin?page=plugins"><span class="ui-nav-icon" aria-hidden="true">◇</span>Plugins</a>
+  <a href="/almond/admin?page=api"><span class="ui-nav-icon" aria-hidden="true">⌘</span>API</a>
+  <a href="/almond/admin?page=almond"><span class="ui-nav-icon" aria-hidden="true">◈</span>Almond</a>
+  <a href="/almond/admin?page=howru"><span class="ui-nav-icon" aria-hidden="true">↗</span>Howru</a>
+  <a href="/almond/admin?page=logs"><span class="ui-nav-icon" aria-hidden="true">≡</span>Logs</a>
+  <a href="/almond/admin?page=docs"><span class="ui-nav-icon" aria-hidden="true">▤</span>Documentation</a>
 
   <!-- Credentials button rewritten as a link -->
-  <a href="javascript:void(0)" class="credentials-btn" onclick="document.getElementById('id01').style.display='block'">
+  <a href="javascript:void(0)" class="credentials-btn" onclick="document.getElementById('id01').style.display='block'"><span class="ui-nav-icon" aria-hidden="true">⚙</span>
     <!--<img src="{{ avatar }}" alt="Avatar" class="nav-avatar">-->
     Credentials
   </a>
 
   <!-- Logout stays a link -->
-  <a href="/almond/admin?page=logout" class="logout-btn">Log out</a>
+  <a href="/almond/admin?page=logout" class="logout-btn"><span class="ui-nav-icon" aria-hidden="true">↪</span>Log out</a>
 </nav>
+<div class="ui-sidebar-bottom"><p class="ui-nav-label">Almond Monitor</p><a href="/howru/monitoring/status"
+   target="_blank"
+   rel="noopener noreferrer">
+  Open monitoring ↗
+</a></div>
+</aside>
+<header class="ui-toolbar"><span class="ui-subtitle">Administration <span aria-hidden="true">/</span> Workspace</span><div class="ui-toolbar-actions"><span>{{ username }}</span><button type="button" class="ui-theme" data-ui-theme aria-pressed="false">Dark mode</button></div></header>
+<div id="ui-content" tabindex="-1"></div>
 
 <p class="info-text">{{ info }}</p>
 <div id="id01" class="modal">
@@ -464,12 +480,12 @@ span.psw {
 <img src="{{ avatar }}" alt="Avatar" class="avatar">
 </div>
 <div class="container">
-<label for="uname"><b>username</b></label>
-<input type="text" placeholder="{{ username }}" name="username"" required>
-<label for="psw"><b>password</b></label>
-<input type="password" placeholder="{{ passwd }}" name="password" required>
-<label for="roles"><b>roles (comma-separated)</b></label>
-<input type="text" placeholder="admin,operator" name="roles" value="{{ roles }}">
+<label for="ui-username"><b>username</b></label>
+<input type="text" placeholder="{{ username }}" id="ui-username" name="username" required>
+<label for="ui-password"><b>password</b></label>
+<input type="password" placeholder="Enter a new password" id="ui-password" name="password" required>
+<label for="ui-roles"><b>roles (comma-separated)</b></label>
+<input type="text" placeholder="admin,operator" id="ui-roles" name="roles" value="{{ roles }}">
 <button type="submit">Update</button>
 </div>
 <div class="container" style="background-color:#f1f1f1">

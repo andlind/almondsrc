@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
     <meta charset="UTF-8">
     <title>Server Monitoring Tag Search</title>
     <style>
@@ -48,8 +49,10 @@
             background-color: #0056b3;
         }
     </style>
+{% include '_almond_ui.html' %}
 </head>
 <body>
+{% include '_almond_toolbar.html' %}
 <img src="{{ user_image }}" alt="User Image" class="logo">
 <div class="form-container">
     <h2>Search Monitoring Labels</h2>

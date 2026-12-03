@@ -1,0 +1,170 @@
+<script>
+(() => {
+  'use strict';
+  const endpoint = {{ url_for('admin_page.overview_data')|tojson }};
+  const initial = JSON.parse(document.getElementById('ao-initial-data').textContent);
+  const root = document.getElementById('ao-health');
+  const list = document.getElementById('ao-issues');
+  const states = ['ok', 'warning', 'critical', 'unknown'];
+  const labels = {healthy: 'All clear', critical: 'Critical', warning: 'Warning', unknown: 'Unknown results', empty: 'Waiting for data', unavailable: 'Data unavailable'};
+  let latest = initial;
+  let timer = null;
+  let controller = null;
+  let stopped = false;
+  let busy = false;
+  let sessionExpired = false;
+
+  function text(id, value) {
+    const node = document.getElementById(id);
+    const next = String(value == null ? '—' : value);
+    if (node.textContent !== next) node.textContent = next;
+  }
+
+  function formatTime(value, includeDate) {
+    if (!value) return 'not available';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return 'not available';
+    return new Intl.DateTimeFormat(undefined, includeDate
+      ? {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'}
+      : {hour: '2-digit', minute: '2-digit', second: '2-digit'}).format(date);
+  }
+
+  function safeLink(node, path) {
+    // Flask supplies root-relative URLs. Keep plugin data out of URL schemes.
+    if (typeof path === 'string' && path.startsWith('/') && !path.startsWith('//') && !path.includes('\\') && !/[\u0000-\u001f]/.test(path)) {
+      node.setAttribute('href', path);
+      node.removeAttribute('aria-disabled');
+      return true;
+    }
+    node.removeAttribute('href');
+    node.setAttribute('aria-disabled', 'true');
+    return false;
+  }
+
+  function renderIssues(issues) {
+    const existing = new Map(Array.from(list.children).map(node => [node.dataset.key, node]));
+    const keep = new Set();
+    issues.forEach((issue, position) => {
+      let node = existing.get(issue.key);
+      if (!node) {
+        node = document.createElement('li');
+        node.className = 'ao-issue';
+        // Only this static structure is HTML. Plugin data always uses textContent.
+        node.innerHTML = '<span class="ao-issue-state"></span><div class="ao-issue-copy"><div class="ao-issue-heading"><a class="ao-issue-link"></a><span class="ao-maintenance">Maintenance</span></div><code class="ao-issue-index"></code><p class="ao-issue-output"></p></div><a class="ao-issue-metrics">Metrics <svg class="ao-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg></a>';
+      }
+      node.dataset.key = issue.key;
+      node.dataset.state = issue.state;
+      node.querySelector('.ao-issue-state').textContent = issue.status;
+      node.querySelector('.ao-issue-index').textContent = issue.index;
+      node.querySelector('.ao-issue-output').textContent = issue.output;
+      node.querySelector('.ao-maintenance').hidden = !issue.maintenance;
+      const name = node.querySelector('.ao-issue-link');
+      name.textContent = issue.name;
+      safeLink(name, issue.metrics_url);
+      const metrics = node.querySelector('.ao-issue-metrics');
+      metrics.hidden = !safeLink(metrics, issue.metrics_url);
+      metrics.setAttribute('aria-label', 'Open metrics for ' + issue.name);
+      // Reuse stable rows so a keyboard user's focused link survives polling.
+      if (list.children[position] !== node) list.insertBefore(node, list.children[position] || null);
+      keep.add(node);
+    });
+    Array.from(list.children).forEach(node => { if (!keep.has(node)) node.remove(); });
+    document.getElementById('ao-attention').hidden = issues.length === 0;
+    text('ao-issue-count', issues.length);
+  }
+
+  function render(data) {
+    root.dataset.state = data.state;
+    root.removeAttribute('data-connection');
+    text('ao-state-label', labels[data.state] || labels.unavailable);
+    text('ao-title', data.headline);
+    text('ao-host', data.host);
+    text('ao-total', data.total);
+    text('ao-check-noun', data.total === 1 ? 'check' : 'checks');
+    text('ao-message', data.message);
+    states.forEach(state => text('ao-count-' + state, data.counts[state]));
+    const percentage = Math.max(0, Math.min(100, Number(data.ok_percentage) || 0));
+    document.getElementById('ao-percentage').firstChild.nodeValue = percentage;
+    document.getElementById('ao-gauge-progress').setAttribute('stroke-dasharray', percentage + ' 100');
+    document.getElementById('ao-gauge').setAttribute('aria-label', percentage + ' percent of checks OK');
+    text('ao-result-caption', data.available ? 'Current check results' : 'No current results');
+    text('ao-data-time', formatTime(data.data_modified_at, true));
+    document.getElementById('ao-data-time').dateTime = data.data_modified_at || '';
+    text('ao-boot-time', formatTime(data.booted_at, true));
+    document.getElementById('ao-boot-time').dateTime = data.booted_at || '';
+    text('ao-uptime', data.environment.uptime);
+    ['node', 'system', 'release', 'processor'].forEach(key => text('ao-env-' + key, data.environment[key]));
+    text('ao-env-python', String(data.environment.python_version || '').split(/\s+/)[0]);
+    document.getElementById('ao-env-python').title = data.environment.python_version || '';
+    data.services.forEach(service => {
+      const node = document.querySelector('[data-service="' + service.id + '"]');
+      if (!node) return;
+      node.dataset.state = service.state;
+      node.querySelector('.ao-service-detail').textContent = service.detail;
+      node.querySelector('.ao-service-label').textContent = service.label;
+    });
+    renderIssues(data.issues);
+    text('ao-live-label', 'Auto-update · 5s');
+    text('ao-connection-note', 'Updated ' + formatTime(data.generated_at, false) + ' · Every 5 seconds');
+    document.getElementById('ao-update-notice').hidden = true;
+  }
+
+  function paused(expired) {
+    root.dataset.connection = 'paused';
+    text('ao-title', expired ? 'SESSION EXPIRED' : 'LIVE UPDATES PAUSED');
+    text('ao-state-label', 'Last known results');
+    text('ao-message', 'The figures below are the last known results, not a live health confirmation.');
+    text('ao-live-label', 'Updates paused');
+    text('ao-result-caption', 'Last known check results');
+    text('ao-update-message', expired ? 'Sign in again to continue live monitoring.' : 'Unable to refresh monitoring data. HowRU will retry automatically.');
+    text('ao-connection-note', 'Last successful update ' + formatTime(latest.generated_at, false));
+    document.getElementById('ao-update-notice').hidden = false;
+    document.getElementById('ao-retry').hidden = expired;
+    document.getElementById('ao-sign-in').hidden = !expired;
+  }
+
+  async function refresh() {
+    if (busy || stopped || sessionExpired || document.hidden) return;
+    clearTimeout(timer);
+    busy = true;
+    controller = new AbortController();
+    const timeout = setTimeout(() => controller && controller.abort(), 10000);
+    try {
+      const response = await fetch(endpoint, {credentials: 'same-origin', cache: 'no-store', headers: {Accept: 'application/json'}, signal: controller.signal});
+      if (response.status === 401 || response.redirected) {
+        sessionExpired = true;
+        paused(true);
+        return;
+      }
+      if (!response.ok) throw new Error('Overview refresh failed');
+      const data = await response.json();
+      if (!data || !labels[data.state] || !data.counts || !Array.isArray(data.issues) || !data.environment || !Array.isArray(data.services)) throw new Error('Invalid overview response');
+      render(data);
+      latest = data;
+    } catch (error) {
+      if (!document.hidden && !stopped) paused(false);
+    } finally {
+      clearTimeout(timeout);
+      controller = null;
+      busy = false;
+      if (!stopped && !sessionExpired && !document.hidden) timer = setTimeout(refresh, 5000);
+    }
+  }
+
+  document.getElementById('ao-retry').addEventListener('click', refresh);
+  document.addEventListener('visibilitychange', () => {
+    clearTimeout(timer);
+    if (document.hidden) {
+      if (controller) controller.abort();
+    } else refresh();
+  });
+  window.addEventListener('pagehide', () => {
+    stopped = true;
+    clearTimeout(timer);
+    if (controller) controller.abort();
+  });
+  window.addEventListener('pageshow', event => { if (event.persisted) { stopped = false; refresh(); } });
+  render(initial);
+  refresh();
+})();
+</script>

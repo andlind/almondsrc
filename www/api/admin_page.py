@@ -2,6 +2,9 @@
 import subprocess
 import json
 import shutil
+import shlex
+import fcntl
+import tempfile
 import re
 import os.path
 import os
@@ -21,11 +24,14 @@ from os import walk
 from flask import Blueprint
 from flask import current_app
 from flask_httpauth import HTTPBasicAuth
-from flask import render_template, session, request, make_response, redirect
-from flask import jsonify
+from flask import render_template, session, request, make_response, redirect, url_for
+from flask import abort, jsonify
 from markupsafe import Markup
-from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.utils import secure_filename
+from werkzeug.security import generate_password_hash
 from collections import deque
+from api.metrics_reader import parse_metrics_lines
+from api.admin_overview import get_admin_overview_snapshot, register_admin_overview
 from venv import logger
 from datetime import datetime, timedelta
 from jose import jwt
@@ -35,38 +41,35 @@ from api.auth2fa import auth_blueprint
 # If you want redirect OAuthCodeFlow remove comment below
 from api.auth.oauth_code import OAuthCodeFlow
 from api import auth_config as config
-from api.auth.service import AuthService
-from api.auth.provider_instance import set_provider, get_provider
 from api.auth.keycloak import KeycloakProvider
-from api.auth.token_utils import ensure_fresh_tokens
 from api.auth.factory import ProviderFactory
+from api.auth.security import origin, require_same_origin
+from api.auth.session_store import get_tokens
 from api.login_handler import (
-    handle_oauth_login,
-    handle_local_login,
     create_session,
     clear_session,
     is_logged_in,
     get_current_user,
     get_user_roles,
     is_admin,
-    extract_roles_from_token,
 )
 
 admin_page = Blueprint('admin_page', __name__, template_folder='templates')
+register_admin_overview(admin_page)
 
 plugins = []
 conf = []
 api_conf = []
 scheduler_conf = []
 extra_conf = []
-api_available_conf = ['api.activeMods', 'api.adminUser', 'api.adminPassword', 'api.authProvider', 'api.authType', 'api.bindPort', 'api.dataDir','api.enableAliases', 'api.enableFile', 'api.enableGUI','api.enableLoginRedirect', 'api.enableMods', 'api.enableOauth','api.enableOtelExporter', 'api.enableOtelFileWatcher', 'api.enablePeriodicOtelExport', 'api.enableProxyCleaner','api.enableScraper', 'api.enableSSL','api.isContainer', 'api.isMetricsProxy', 'api.isProxy', 'api.localMetrics','api.metricsDir', 'api.multiMetrics', 'api.multiServer', 'api.otelExportInterval', 'api.otlpEndpoint', 'api.persistant2fa', 'api.proxyCleanerSeconds', 'api.showDashboard', 'api.sslCertificate', 'api.sslKey', 'api.startPage', 'api.stateType', 'api.useGUI', 'api.useProxyAlerting', 'api.userFile', 'api.useSSL', 'api.wsgi', 'data.jsonFile', 'data.metricsFile', 'scheduler.storeDir', 'scheduler.configFile', 'scheduler.dataDir', 'plugins.directory', 'plugins.declaration']
+api_available_conf = ['api.activeMods', 'api.adminUser', 'api.adminPassword', 'api.authProvider', 'api.authType', 'api.bindPort', 'api.dataDir','api.enableAliases', 'api.enableFile', 'api.enableGUI','api.enableLoginRedirect', 'api.enableMods', 'api.enableOauth','api.enableOtelExporter', 'api.enableOtelFileWatcher', 'api.enablePeriodicOtelExport', 'api.enableProxyCleaner','api.enableScraper', 'api.enableSSL','api.isContainer', 'api.isMetricsProxy', 'api.isProxy', 'api.localMetrics','api.metricsDir', 'api.multiMetrics', 'api.multiServer', 'api.otelExportInterval', 'api.otlpEndpoint', 'api.persistent2fa', 'api.proxyCleanerSeconds', 'api.showDashboard', 'api.sslCertificate', 'api.sslKey', 'api.startPage', 'api.stateType', 'api.useGUI', 'api.useProxyAlerting', 'api.userFile', 'api.useSSL', 'api.wsgi', 'data.jsonFile', 'data.metricsFile', 'scheduler.storeDir', 'scheduler.configFile', 'scheduler.dataDir', 'plugins.directory', 'plugins.declaration']
 
 scheduler_available_conf = ['almond.alertsToMail', 'almond.alertsToSlack', 'almond.api', 'almond.autodetectPlugins', 'almond.autoMemoryOptimization', 'almond.enableCollector', 'almond.enableIamAud', 'almond.enforeIAMRoles', 'almond.iamAud', 'almond.iamIssuer', 'almond.iamPublicKey', 'almond.iamRolesAccepted', 'almond.inventoryFileName', 'almond.logHealCommand', 'almond.port', 'almond.pushInterval', 'almond.pushPort', 'almond.pushUrl', 'almond.saveInventory', 'almond.standalone', 'almond.tryToHeal', 'almond.useMetricsPush', 'almond.usePush', 'almond.useSSL', 'almond.certificate', 'almond.key', 'collector.getPluginMetadata', 'collector.getPluginMetrics', 'collector.getServerData', 'collector.isVerbose', 'data.jsonFile', 'data.saveOnExit', 'data.metricsFile', 'data.metricsOutputPrefix', 'plugins.directory', 'plugins.declaration', 'scheduler.allowAllHosts', 'scheduler.useTLS', 'scheduler.certificate', 'scheduler.key','scheduler.confDir', 'scheduler.kafkaConfigFile', 'scheduler.logDir', 'scheduler.logToStdout', 'scheduler.logPluginOutput', 'scheduler.runGardenerAtStart','scheduler.storeResults', 'scheduler.format', 'scheduler.initSleepMs', 'scheduler.sleepMs', 'scheduler.kafkaAvro', 'scheduler.schemaName', 'scheduler.schemaRegistryUrl', 'scheduler.useExternal','scheduler.truncateLog', 'scheduler.truncateLogInterval', 'scheduler.tuneTimer', 'scheduler.tunerCycle', 'scheduler.tuneMaster', 'scheduler.dataDir', 'scheduler.storeDir', 'scheduler.hostName', 'scheduler.enableGardener', 'scheduler.gardenerScript', 'scheduler.gardenerRunInterval', 'scheduler.quickStart', 'scheduler.metricsOutputPrefix', 'scheduler.enableClearDataCache', 'scheduler.enableKafkaExport', 'scheduler.enableKafkaTag', 'scheduler.enableKafkaId', 'scheduler.kafkaStartId', 'scheduler.kafkaBrokers', 'scheduler.kafkaTopic', 'scheduler.kafkaTag', 'scheduler.enableKafkaSSL', 'scheduler.kafkaCACertificate', 'scheduler.kafkaProducerCertificate', 'scheduler.kafkaSSLKey', 'scheduler.useKafkaConfigFile','scheduler.clearDataCacheInterval', 'scheduler.dataCacheTimeFrame', 'scheduler.type', 'gardener.CleanUpTime']
 
 users = {}
 hasToken=False
 usertoken = "None"
-current_version = '26.3.1'
+current_version = '26.4.1'
 
 auth_provider_name = "local"
 auth_init = False
@@ -121,6 +124,25 @@ user_secrets = {}
 #auth = AuthService(provider)
 auth = None
 
+_DESCRIPTION_PATTERN = re.compile(r"\[([A-Za-z0-9_-]+)\][ \t]+(\S.*)")
+
+
+def validate_plugin_fields(description, arguments):
+    """Return trimmed values, or raise ValueError for an invalid submission."""
+    description = (description or "").strip()
+    arguments = (arguments or "").strip()
+    match = _DESCRIPTION_PATTERN.fullmatch(description)
+    if not match:
+        raise ValueError(
+            "Use [index] Description. The index may contain only letters, "
+            "numbers, - and _."
+        )
+    if match.group(1).casefold() == "check_yourval":
+        raise ValueError("Replace check_yourval with an index for this monitoring object.")
+    if not arguments:
+        raise ValueError("Enter the plugin arguments.")
+    return description, arguments
+
 def load_plugins():
     global plugins
     global declaration_file
@@ -166,8 +188,8 @@ def load_executable_roles():
 def user_has_executable_role(user_roles):
     """Check if user has any of the executable_roles."""
     if not executable_roles:
-        return True  # No restrictions if empty
-    return any(role in executable_roles for role in user_roles)
+        return isinstance(user_roles, list) and bool({'admin', 'operator', 'realm_admin'}.intersection(user_roles))
+    return isinstance(user_roles, list) and any(role in executable_roles for role in user_roles)
 
 
 def load_conf(isGlobal):
@@ -297,99 +319,84 @@ def get_session_user_roles():
 
     return ','.join(roles)
 
-def set_new_password(username, password, roles=None):
-    global admin_user_file
-
-    # Ensure we remove leading/trailing whitespace
+def set_new_password(username, password, roles=None, *, preserve_roles=False):
+    """Update credentials under a lock and publish a complete file atomically."""
     username = username.strip()
-    password = password.strip()
-    if roles:
-        roles = [r.strip() for r in roles.split(',') if r.strip()]
-    else:
-        roles = ["admin"]  # default
-
-    #user = session.get('user', 'Unknown user')
-    user = get_session_user()
-    current_username = user.get('username', 'unknown')
-    #logger.info(session['user'] + " trying to set new password for user '" + username + "'.")
-    logger.info(f"{current_username} trying to set new password for user '{username}'.")
-    # Validate input upfront
     if len(username) < 4 or len(password) < 6:
-        info = "Error updating credentials"
-        logger.warning("Failed updating password for user '" + username + "'.")
-        return info
+        return "Error updating credentials"
+    if roles is None:
+        roles = ["admin"]
+    elif isinstance(roles, str):
+        roles = [role.strip() for role in roles.split(",") if role.strip()]
 
-    # Merge all user entries into one dictionary
-    user_data = {}
-    with open(admin_user_file, 'r') as file:
-        for line in file:
-            try:
-                # Each line should be a JSON object with a single key-value pair
-                entry = json.loads(line.strip())
-                user_data.update(entry)
-            except json.JSONDecodeError:
-                logger.error("JSON decoding failed for line: '{}'".format(line.strip()))
-                continue
+    path = os.path.realpath(admin_user_file)
+    lock_fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(lock_fd, "rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        entries = {}
+        with open(path, encoding="utf-8") as source:
+            for line in source:
+                try:
+                    record = json.loads(line)
+                    if isinstance(record, dict):
+                        entries.update(record)
+                except ValueError:
+                    logger.warning("Skipped invalid JSON in the user credentials file.")
+        previous = entries.get(username)
+        if preserve_roles:
+            if isinstance(previous, dict):
+                roles = previous.get("roles") or []
+            elif isinstance(previous, str):
+                roles = ["operator"]
+            else:
+                abort(403)
 
-    # Debug: log the old password hash if it exists
-    old_hash = user_data.get(username)
-    #logger.debug("OLD HASH for user '{}': {}".format(username, old_hash))
+        updated = dict(previous) if isinstance(previous, dict) else {}
+        updated.pop("hash", None)
+        updated.update(password=generate_password_hash(password), roles=roles)
+        entries[username] = updated
 
-    # Generate new hash and update the user entry
-    new_hash = generate_password_hash(password)
-    #logger.debug("NEW HASH for user '{}': {}".format(username, new_hash))
-    user_data[username] = {
-        "password": new_hash,
-        "roles": roles
-    }
+        fd, temporary = tempfile.mkstemp(prefix=".howru-users-", dir=os.path.dirname(path))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as target:
+                for user, record in entries.items():
+                    target.write(json.dumps({user: record}) + "\n")
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+    return "Credentials updated."
 
-    # Write all user credentials back to the file
-    with open(admin_user_file, 'w') as file:
-        for user, pwd_data in user_data.items():
-            file.write(json.dumps({user: pwd_data}) + "\n")
-
-    info = "Credentials updated."
-    logger.info("Password and roles updated for user '{}'.".format(username))
-    return info
 
 def get_user_token():
-    global usertoken
-    username = session.get('user', {}).get('username')
-    if not username:
-        return
-
-    token_files = ["/etc/almond/tokens", "/etc/almond/users.conf"]
-    for token_file in token_files:
+    """Return a saved Almond API token for the current local identity."""
+    user = get_session_user()
+    if user.get("provider") != "local":
+        return None
+    username = user["username"]
+    for token_file in ("/etc/almond/tokens", admin_user_file):
         try:
-            with open(token_file, "r") as f:
-                for line in f:
+            with open(token_file, encoding="utf-8") as source:
+                for line in source:
                     line = line.strip()
-                    if not line:
-                        continue
-
-                    if token_file.endswith('/users.conf') or line.startswith('{'):
+                    if line.startswith("{"):
                         try:
                             entry = json.loads(line)
-                            if username in entry:
-                                usertoken = entry.get("token", usertoken)
-                                return
-                        except json.JSONDecodeError:
-                            if token_file.endswith('/users.conf'):
-                                logger.warning("[get_user_token] json.JSONDecodeError in %s", token_file)
+                        except ValueError:
                             continue
-
-                    parts = line.rsplit(None, 1)
-                    if len(parts) == 2:
-                        line_username, line_token = parts
-                        if line_username == username:
-                            usertoken = line_token
-                            return
-        except FileNotFoundError:
+                        if username in entry:
+                            record = entry[username]
+                            token = record.get("token") if isinstance(record, dict) else None
+                            token = token or entry.get("token")
+                            if isinstance(token, str) and token:
+                                return token
+                    elif token_file != admin_user_file:
+                        parts = line.rsplit(None, 1)
+                        if len(parts) == 2 and parts[0] == username:
+                            return parts[1]
+        except OSError:
             continue
-        except Exception as e:
-            logger.info("[get_user_token] No token found for user '%s' in %s: %s", username, token_file, e)
-
-    logger.critical("[get_user_token] Could not find token file /etc/almond/tokens or /etc/almond/users.conf.")
+    return None
 
 def delete_user_entries():
     new_lines = []
@@ -675,122 +682,7 @@ def parse_metrics_file(file_name):
         actual_file_path.endswith(metrics_file_name)
     )
 
-    parsed_logs = []
-
-    # --- MODE 1: CURRENT METRICS (PROMETHEUS FORMAT - NO CHARTS) ---
-    if is_monitor:
-        # Matches both 'metric{labels} val' AND 'metric val'
-        promo_pattern = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*?)\})?\s+(.*)$")
-        
-        for line in return_list:
-            line = line.strip()
-            if not line or line.startswith('#'):
-                continue
-            
-            match = promo_pattern.search(line)
-            if match:
-                parsed_logs.append({
-                    'metric': match.group(1),
-                    'labels': match.group(2) or '',
-                    'value': match.group(3)
-                })
-            else:
-                parsed_logs.append({'raw': line})
-
-        return {
-            'is_monitor': True,
-            'logs': parsed_logs,
-            'chart_labels': [],
-            'charts_data': []
-        }, None, 200
-
-    # --- MODE 2: HISTORICAL LOGS (NAGIOS FORMAT - WITH CHARTS) ---
-    timestamps = []
-    history = []
-    num_pattern = re.compile(r"([-+]?\d*\.\d+|\d+)")
-    status_codes = {'OK': 0, 'WARNING': 1, 'CRITICAL': 2, 'UNKNOWN': 3}
-
-    for line in return_list:
-        line = line.replace('\n', '').strip()
-        if not line:
-            continue
-
-        parts = line.split('|')
-        main_part = parts[0].strip()
-        perf_part = parts[1].strip() if len(parts) > 1 else ""
-
-        try:
-            main_split = [x.strip() for x in main_part.split(',', 2)]
-            if len(main_split) >= 3:
-                date_str, plugin, message = main_split[0], main_split[1], main_split[2]
-            else:
-                date_str, plugin, message = main_split[0], "Unknown", main_part
-
-            known_statuses = ['OK', 'WARNING', 'CRITICAL', 'UNKNOWN']
-            status = "UNKNOWN"
-            clean_message = message.replace(':', ' ').replace('-', ' ').replace('.', ' ').replace(',', ' ')
-            for word in clean_message.split():
-                if word.upper() in known_statuses:
-                    status = word.upper()
-                    break
-        except Exception:
-            continue
-
-        current_metrics = {}
-        if perf_part:
-            metrics = perf_part.split()
-            for metric_str in metrics:
-                if '=' in metric_str:
-                    label, val_data = metric_str.split('=', 1)
-                    label = label.replace("'", "").replace('"', "")
-                    raw_val = val_data.split(';')[0]
-                    match = num_pattern.search(raw_val)
-                    if match:
-                        current_metrics[label] = float(match.group(1))
-
-        if not current_metrics:
-            current_metrics['return_code'] = status_codes.get(status, 3)
-
-        parsed_logs.append({
-            'date': date_str,
-            'plugin': plugin,
-            'status': status,
-            'message': message,
-            'perf': perf_part
-        })
-
-        if current_metrics:
-            date_parts = date_str.split(' ')
-            time_label = date_parts[3] if len(date_parts) > 3 else date_str
-            timestamps.append(time_label)
-            history.append(current_metrics)
-
-    timestamps.reverse()
-    history.reverse()
-
-    all_metric_names = set()
-    for h in history:
-        all_metric_names.update(h.keys())
-
-    colors = ['#007bff', '#28a745', '#dc3545', '#ffc107', '#17a2b8', '#6610f2', '#e83e8c', '#fd7e14']
-    charts_data = []
-
-    for idx, metric_name in enumerate(sorted(all_metric_names)):
-        data = [h.get(metric_name, None) for h in history]
-        safe_id = re.sub(r'\W+', '_', metric_name)
-        charts_data.append({
-            'id': f"chart_{safe_id}",
-            'title': metric_name,
-            'data': data,
-            'color': colors[idx % len(colors)]
-        })
-
-    return {
-        'is_monitor': False,
-        'logs': parsed_logs,
-        'chart_labels': timestamps,
-        'charts_data': charts_data
-    }, None, 200
+    return parse_metrics_lines(return_list, is_monitor)
 
 def get_status(this_data):
     global jasonFile
@@ -920,7 +812,7 @@ def update_plugin_object(id, t):
         fp.truncate()
         fp.writelines(lines)
 
-def execute_plugin_object(id):
+def execute_plugin_object(id, token):
     # Check if almond is binding and on which port
     global almond_api
     global almond_port
@@ -953,9 +845,9 @@ def execute_plugin_object(id):
         except socket.error as e:
             print ("Connection error: %s" % e)
             return 2;
-        data = f'{{"action":"execute", "id":"{id}", "token":"xtw%p15899764887938680313afghk"}}'
+        data = json.dumps({"action": "execute", "id": id, "token": token})
         try:
-            clientSocket.send(data.encode())
+            clientSocket.sendall(data.encode())
         except socket.error as e:
             print ("Error sending data: %s" % e) 
             return 2;
@@ -1134,47 +1026,6 @@ def restart_api():
 #}
 
 #@auth.verify_password
-#def verify_password(username, password):
-#    global admin_user_file
-#    if os.path.isfile(admin_user_file):
-#        users = json.load(open(admin_user_file))
-#    else:
-#        users = {}
-#    if username in users:
-#        return check_password_hash(users.get(username), password)
-#    return False
-
-def verify_password(username, password):
-    global admin_user_file, users
-    users = {}
-    if os.path.isfile(admin_user_file):
-        with open(admin_user_file, 'r') as f:
-            for line_num, line in enumerate(f, 1):
-                try:
-                    user_data = json.loads(line.strip())
-                    for user_key, value in user_data.items():
-                        if isinstance(value, str):
-                            users[user_key] = {
-                                "password_hash": value,
-                                "roles": ["admin"],
-                            }
-                        elif isinstance(value, dict):
-                            pwd_hash = value.get("password") or value.get("hash")
-                            roles = value.get("roles", []) or []
-                            users[user_key] = {
-                                "password_hash": pwd_hash,
-                                "roles": roles,
-                            }
-                except json.JSONDecodeError as e:
-                    print(f"Warning: Invalid JSON format at line {line_num}: {str(e)}")
-                    continue
-    else:
-        users = {}
-    user_record = users.get(username)
-    if user_record and check_password_hash(user_record.get("password_hash"), password):
-        return user_record.get("roles", ["admin"])
-    return None
-
 def beautify_json(text):
     import re
     from markupsafe import Markup
@@ -1217,7 +1068,12 @@ def view_metrics(file_name, user_image=None):
         'metrics_an.html',
         file=file_name,
         user_image=user_image,
-        is_monitor=is_monitor
+        is_monitor=is_monitor,
+        metrics_public=False,
+        metrics_data_url=url_for(
+            "admin_page.get_metrics_api", file_name=file_name
+        ),
+        metrics_back_url=url_for("admin_page.index", page="metrics")
     )
 
 #@admin_page.route('/almond/admin/metrics_old/<file_name>')
@@ -1402,49 +1258,79 @@ def get_metrics_api(file_name):
 
 # Shared admin assets; pages and form actions use the same templates and URL.
 ADMIN_IMAGE = '/static/almond_small.png'
+HOWRU_IMAGE = '/static/howru_logo.png'
 LOGIN_IMAGE = '/static/almond.png'
 ADMIN_AVATAR = '/static/almond_avatar.png'
 ADMIN_LOGO = '/static/oig7.jpg'
 
 
+def _oauth_settings():
+    settings = {}
+    paths = (almond_conf_file, "/etc/almond/api.conf", "/etc/almond/admin.conf")
+    for filename in paths:
+        try:
+            with open(filename, encoding="utf-8") as source:
+                for line in source:
+                    name, separator, value = line.partition("=")
+                    if separator and name.strip() in {"api.authProvider", "api.enableOauth", "api.enableLoginRedirect"}:
+                        settings[name.strip()] = value.strip()
+        except FileNotFoundError:
+            continue
+    return settings
+
+
+def oauth_redirect_configured():
+    settings = _oauth_settings()
+    return settings.get("api.authProvider", "local").lower() != "local" and _enabled_setting(settings, "api.enableOauth")
+
+
+def _enabled_setting(settings, name):
+    return settings.get(name, "").lower() in {"1", "true", "on", "yes"}
+
+
+def configured_oauth_provider():
+    try:
+        settings = _oauth_settings()
+        name = settings.get("api.authProvider", "local").lower()
+        if name == "local" or not _enabled_setting(settings, "api.enableOauth"):
+            return None
+        provider = ProviderFactory.create(name, _enabled_setting(settings, "api.enableLoginRedirect"), config)
+        public_origin = origin(os.environ.get("HOWRU_PUBLIC_ORIGIN"))
+        if public_origin is None or public_origin != origin(provider.redirect_uri):
+            raise ValueError("HOWRU_PUBLIC_ORIGIN must match the provider redirect URI origin")
+        provider.role_mapping = getattr(config, "PROVIDER_ROLE_MAP", {})
+        provider.roles_claim = getattr(config, "PROVIDER_ROLES_CLAIM", "roles")
+        provider.token_auth_method = getattr(config, "PROVIDER_TOKEN_AUTH_METHOD", "client_secret_post")
+        if provider.token_auth_method not in {"client_secret_post", "client_secret_basic"}:
+            raise ValueError("Unsupported OIDC client authentication method")
+        return provider
+    except (OSError, ValueError, TypeError, AttributeError):
+        logger.warning("Invalid HowRU OAuth configuration.")
+        abort(503, description="Check the configured HowRU OAuth provider and enable redirect login.")
+
+
 def _create_admin_session():
-    """Authenticate a submitted login and retain its home-template values."""
-    username = request.form['uname'].strip()
-    password = request.form['psw'].strip()
-
-    provider = ProviderFactory.create(auth_provider_name, enable_login_redirect, config)
-    token_data = provider.authenticate(username=username, password=password)
-
-    if token_data:
-        user_session = handle_oauth_login(provider, token_data, auth_provider_name)
-        if user_session:
-            create_session(user_session)
-            logger.info(f"User {username} logged in. Roles: {user_session.get('roles', [])}")
-        else:
-            session['login'] = 'false'
-            session.pop('login', None)
-            session.pop('user', None)
-            logger.warning(f"Failed to process login for user {username}")
-    else:
-        roles = verify_password(username, password)
-        if roles is not None:
-            user_session = handle_local_login(username, roles)
-            create_session(user_session)
-            logger.info(f"User {username} logged in locally")
-        else:
-            session['login'] = 'false'
-            session.pop('login', None)
-            session.pop('user', None)
-            logger.warning(f"Failed login attempt for user {username}")
-    return username, password
+    """Authenticate local credentials using the same parser as the 2FA form."""
+    from api.auth2fa import _local_identity
+    clear_session()
+    username = (request.form.get("uname") or "").strip()
+    password = request.form.get("psw") or ""
+    user = _local_identity(username, password, path=admin_user_file)
+    if user is not None:
+        create_session(user)
+    return username, ""
 
 
 def _handle_change_credentials():
     info = ''
     username = request.form['username']
     password = request.form['password']
-    roles = request.form.get('roles', '')
-    set_new_password(username.strip(), password.strip(), roles)
+    roles = request.form.get("roles", "")
+    user = get_session_user()
+    self_service = not is_admin(user)
+    if self_service and (user.get("provider") != "local" or username.strip() != user.get("username")):
+        abort(403)
+    info = set_new_password(username, password, roles, preserve_roles=self_service)
     howru_state = check_service_state("howru")
     almond_state = check_service_state("almond")
     data = load_status_data()
@@ -1455,8 +1341,7 @@ def _handle_change_credentials():
     env_status = get_sys_info()
     current_user_roles = get_session_user_roles()
     logger.info("Rendering admin.html")
-    return render_template('admin.html', info = info, sys_info=env_status,version=current_version, username=username, passwd=password, roles=current_user_roles, logo_image=ADMIN_IMAGE, avatar=ADMIN_AVATAR, logo=ADMIN_LOGO, almond_state=almond_state, howru_state=howru_state, status=status)
-
+    return render_template('admin.html', info = info, sys_info=env_status,version=current_version, username=username, roles=current_user_roles, logo_image=ADMIN_IMAGE, avatar=ADMIN_AVATAR, logo=ADMIN_LOGO, almond_state=almond_state, howru_state=howru_state, status=status)
 
 def _handle_plugins():
     if 'delete_line' in request.form:
@@ -1548,7 +1433,15 @@ def _handle_execute_plugin():
     logger.info("Received action type 'execute plugin'")
     info = ""
     pid = request.form['plugin_id']
-    exr = execute_plugin_object(pid)
+    if get_session_user().get("provider") != "local":
+        token = _current_oauth_token()
+        if not token:
+            abort(403, description="Sign in again to run an Almond check.")
+        return _send_admin_api_request(json.dumps({"action": "execute", "id": pid}), token)
+    token = get_user_token()
+    if not token:
+        abort(403, description="Configure a saved Almond API token for your local account.")
+    exr = execute_plugin_object(pid, token)
     if (exr == 0):
         info = "Plugin execution sent to Almond."
         logger.info(info)
@@ -1650,26 +1543,41 @@ def _handle_addplugin():
         value = value.strip()
         if key and value:
             labels[key] = value
-    if (test_this == 'True'):
-        plugin_cmd = plugins_directory + '/' + plugin
+    try:
+        description, arguments = validate_plugin_fields(description, arguments)
+    except ValueError as error:
+        return render_template(
+            "testplugin.html", info=str(error), description=description,
+            output="", plugin=plugin, args=arguments, active=plugin_active, interval=interval,
+            labels=labels, user_image=ADMIN_IMAGE, avatar=ADMIN_AVATAR,
+        ), 400
+
+    if test_this == 'True':
+        # Debian installations can populate this directory with plugin symlinks.
+        plugin_cmd = os.path.abspath(os.path.join(plugins_directory, plugin))
+        if (not plugin or plugin != os.path.basename(plugin)
+                or not os.path.isfile(plugin_cmd) or not os.access(plugin_cmd, os.X_OK)):
+            abort(400, description="Choose an installed plugin.")
         plugin_args = arguments.strip()
-        runcmd = plugin_cmd + " " + plugin_args
         try:
-            out = subprocess.check_output(
-              [runcmd],
-              shell=True,
-              stderr=subprocess.STDOUT
-            )
-        except subprocess.CalledProcessError as e:
-            out = e.output
-            logger.warning("CalledProcessError: " + out.decode('utf-8'))
+            argv = [plugin_cmd, *shlex.split(plugin_args)]
+        except ValueError:
+            abort(400, description="Plugin arguments contain an unmatched quote.")
+        try:
+            out = subprocess.check_output(argv, stderr=subprocess.STDOUT, timeout=30)
+        except subprocess.CalledProcessError as error:
+            out = error.output
+        except subprocess.TimeoutExpired:
+            return "Plugin test timed out", 504
+        except OSError:
+            return "Could not run the selected plugin", 400
 
         logger.info("Rendering template testplugin.html")
 
         return render_template(
             'testplugin.html',
             description=description.strip(),
-            output=out.decode('UTF-8').strip(),
+            output=out.decode('UTF-8', errors='replace').strip(),
             plugin=plugin.strip(),
             args=plugin_args.strip(),
             active=plugin_active,
@@ -1751,20 +1659,25 @@ def _handle_addconf():
 
 
 def _handle_upload_plugin():
-    logger.info("Received action type 'upload_plugin'")
-    white_list = ['sh', 'csh', 'ksh', 'py', 'pl', 'rb']
-    f = request.files['filename']
-    upload_name = f.filename.split('.')
-    if upload_name[1] in white_list:
-        f.save(f.filename)
-        dest = "/opt/almond/plugins/" + f.filename
-        shutil.move(f.filename, dest)
-        os.chmod(dest, 0o750)
-        logger.info(f.filename + " uploaded successfully")
-        return render_template('upload.html', user_image=ADMIN_IMAGE, info=f.filename + ' uploaded successfully', avatar=ADMIN_AVATAR)
-    else:
-        logger.info(f.filename + " was not recognized as a valid script file")
-        return render_template('upload.html', user_image=ADMIN_IMAGE, info=f.filename + ' was not recognized as a valid script file.', avatar=ADMIN_AVATAR)
+    uploaded = request.files.get("filename")
+    if not uploaded or not uploaded.filename:
+        abort(400, description="Choose a plugin file.")
+    filename = secure_filename(uploaded.filename)
+    if filename != uploaded.filename or os.path.splitext(filename)[1] not in {".sh", ".csh", ".ksh", ".py", ".pl", ".rb"}:
+        abort(400, description="Use a plugin filename with a supported extension.")
+    destination = os.path.join(plugins_directory, filename)
+    try:
+        with open(destination, "xb") as target:
+            try:
+                uploaded.save(target)
+                os.fchmod(target.fileno(), 0o750)
+            except Exception:
+                os.unlink(destination)
+                raise
+    except FileExistsError:
+        abort(409, description="A plugin with this name already exists.")
+    return render_template("upload.html", user_image=ADMIN_IMAGE,
+                           info=filename + " uploaded successfully", avatar=ADMIN_AVATAR)
 
 
 def _handle_show_metrics():
@@ -1788,142 +1701,113 @@ def _handle_show_metrics():
             f.close()
     if is_metrics:
         logger.info("Rendering template metrics_an.html")
-        return view_metrics(file_name, user_image=ADMIN_IMAGE)
+        return view_metrics(metric_selection, user_image=ADMIN_IMAGE)
     else:
         logger.info("Rendering template show_metrics.html")
         return render_template("show_metrics.html", user_image=ADMIN_IMAGE, avatar=ADMIN_AVATAR)
 
-
 def _handle_show_log():
     logger.info("Received action_type 'show_log'")
+
     if not enable_gui:
         return render_template("403.html")
-    log_selection = request.form['logfile']
-    if not log_selection == -1:
-        file_name = '/var/log/almond/' + log_selection
-        try:
-            limit = int(request.form['limit'])
-        except ValueError:
-            limit = 100
-        except KeyError:
-            limit = 100
-        with open(file_name, 'r') as file:
-            lines = deque(file, maxlen=limit)
-            file.close()
-        log = list(lines)
-        log.reverse()
-        logger.info("Rendering template show_log_a.html")
-        return render_template("show_log_a.html", log_name=log_selection, log=log, logo_image=ADMIN_IMAGE, avatar=ADMIN_AVATAR)
-    else:
-        return render_template("show_log_a.html", log_name="None", log="No file selected", logo_image=ADMIN_IMAGE, avatar=ADMIN_AVATAR)
+
+    log_selection = (request.form.get("logfile") or "").strip()
+
+    if log_selection in ("", "-1"):
+        return render_template(
+            "show_log_a.html",
+            log_name="None",
+            log=["No file selected"],
+            logo_image=ADMIN_IMAGE,
+            avatar=ADMIN_AVATAR
+        )
+
+    try:
+        limit = int(request.form.get("limit", "100"))
+    except (TypeError, ValueError):
+        limit = 100
+
+    limit = max(1, min(limit, 5000))
+    file_name = "/var/log/almond/" + log_selection
+
+    with open(file_name, "r") as file:
+        lines = deque(file, maxlen=limit)
+
+    log = list(reversed(lines))
+
+    logger.info("Rendering template show_log_a.html")
+    return render_template(
+        "show_log_a.html",
+        log_name=log_selection,
+        log=log,
+        logo_image=ADMIN_IMAGE,
+        avatar=ADMIN_AVATAR
+    )
+
+READ_API_ACTIONS = {1, 4, 5, 10}
+EXECUTE_API_ACTIONS = {2, 3}
+SUPPORTED_API_ACTIONS = READ_API_ACTIONS | EXECUTE_API_ACTIONS | {6, 7, 8, 11, 12, 13, 15, 16}
+
+
+def _current_oauth_token():
+    if get_session_user().get("provider") == "local":
+        return None
+    tokens = get_tokens(configured_oauth_provider(), refresh=True)
+    return tokens.get("access_token") if tokens else None
 
 
 def _handle_actionapi():
-    """Build the selected Almond action, then send it to the API."""
-    logger.info("Received action_type 'actionapi'")
-    action_id = int(request.form["action_id"])
-    session_token = ""
-    if "tokens" in session:
-        session_token = session.get("tokens", {}).get("access_token", "")
-
-    token_required_actions = [2, 3, 6, 7, 8, 11]
-    if action_id in token_required_actions:
-        form_token = request.form.get("token", "").strip()
-        if not form_token and not session_token:
-            logger.warning("Token required for action %d but none provided", action_id)
-            return render_template('actionapi.html', user_image=ADMIN_IMAGE, data="Error: Token is required for this action. Please provide a token or log in with OAuth.", errors=1, avatar=ADMIN_AVATAR)
-
-    action_str = "{\"action\":"
-    flags_str = "\"flags\":\""
-    if (action_id == 1 or action_id == 2 or action_id == 3):
-        name = request.form["name"]
-        flags = request.form["flags"]
-        if (flags == "1"):
-            flags_str += "verbose\""
-        elif (flags == "3"):
-            flags_str += "all\""
-        else:
-            flags_str += "none\""
-        if (action_id == 1):
-            action_str += "\"read\""
-        elif (action_id == 2):
-            action_str += "\"run\""
-        else:
-            action_str += "\"runread\""
-        action_str += ", \"id\":\"" + name + "\", " + flags_str
-        if (action_id > 1 and not "tokens" in session):
-            print("Form token exists")
-            print(form_token)
-            token = request.form.get("token", "").strip() #or session_token
-            action_str += ", \"token\":\"" + token + "\"}"
-        else:
-            action_str += "}"
-    elif (action_id == 4):
-        action_str = "{\"action\":\"metrics\", \"name\":\"get_metrics\"}"
-    elif (action_id == 5):
-        variable = request.form["variable"]
-        action_str += "\"getvar\", \"name\":\"" + variable + "\"}"
-    elif (action_id == 6 or action_id == 7):
-        if (action_id == 6):
-            action_str += "\"enable\""
-        else:
-            action_str += "\"disable\""
-        feature = request.form["function"]
-        token = request.form.get("token", "").strip() #or session_token
-        if (token):
-            action_str += ", \"name\":\"" + feature + "\", \"token\":\"" + token + "\"}"
-        else:
-            action_str += ", \"name\":\"" + feature + "\"}"
-    elif (action_id == 8):
-        variable = request.form["variable"]
-        value = request.form["value"]
-        token = request.form.get("token", "").strip() #or session_token
-        if (token):
-            action_str += "\"setvar\", \"name\":\"" + variable + "\", \"value\":\"" + value + "\", \"token\":\"" + token + "\"}"
-        else:
-            action_str += "\"setvar\", \"name\":\"" + variable + "\", \"value\":\"" + value + "\"}"
-    elif (action_id == 10):
-        flags = "all"
-        action_str += "\"read\", \"name\":\"check_all\", \"flags\":\"" + flags + "\"}"
-    elif (action_id == 11):
-        id = request.form["id"]
-        value = request.form["value"]
-        token = request.form.get("token", "").strip() #or session_token
-        if (token):
-            action_str += "\"maintenance\", \"id\":\"" + id + "\", \"value\":\"" + value + "\", \"token\":\"" + token + "\"}"
-        else:
-            action_str += "\"maintenance\", \"id\":\"" + id + "\", \"value\":\"" + value + "\"}"
-    elif (action_id == 12):
-        value = request.form["name"]
-        action_str += "\"almond\", \"name\":\"" + value + "\"}"
-    elif (action_id == 13):
-        value = request.form["name"]
-        action_str += "\"check\", \"name\":\"" + value + "\"}"
-    elif (action_id == 15):
-        name = request.form.get("name", "")
-        flags = request.form["flags"]
+    action_id = request.form.get("action_id", type=int)
+    if action_id not in SUPPORTED_API_ACTIONS:
+        abort(400, description="Unknown Almond API action.")
+    names = {1: "read", 2: "run", 3: "runread", 4: "metrics", 5: "getvar",
+             6: "enable", 7: "disable", 8: "setvar", 10: "read",
+             11: "maintenance", 12: "almond", 13: "check", 15: "monitor", 16: "inventory"}
+    payload = {"action": names[action_id]}
+    if action_id in (1, 2, 3):
+        payload.update(id=request.form["name"],
+                       flags={"1": "verbose", "3": "all"}.get(request.form["flags"], "none"))
+    elif action_id == 4:
+        payload["name"] = "get_metrics"
+    elif action_id in (5, 8):
+        payload["name"] = request.form["variable"]
+        if action_id == 8:
+            payload["value"] = request.form["value"]
+    elif action_id in (6, 7):
+        payload["name"] = request.form["function"]
+    elif action_id == 10:
+        payload.update(name="check_all", flags="all")
+    elif action_id == 11:
+        payload.update(id=request.form["id"], value=request.form["value"])
+    elif action_id in (12, 13):
+        payload["name"] = request.form["name"]
+    elif action_id == 15:
         options = request.form.get("options", "")
         if not options:
-            return "Options cannot be blank", 400
+            abort(400, description="Options cannot be blank.")
         warning = request.form.get("warning", "")
         critical = request.form.get("critical", "")
-        arguments = "-w " + warning + " -c " + critical
+        payload.update(id=request.form.get("name", ""), flags=request.form["flags"],
+                       option=options, args="-w " + warning + " -c " + critical)
+    elif action_id == 16:
+        payload["name"] = request.form.get("flags", "")
 
-        action_obj = {
-            "action": "monitor",
-            "id": name,
-            "flags": flags,
-            "option": options,
-            "args": arguments
-        }
-
-        action_str = json.dumps(action_obj)
-    elif (action_id == 16):
-        name = request.form.get("flags", "")
-        action_str += "\"inventory\", \"name\":\"" + name + "\"}"
-    else:
-        print ("Action id error")
-    return _send_admin_api_request(action_str, session_token)
+    session_token = None
+    if action_id not in READ_API_ACTIONS:
+        session_token = _current_oauth_token()
+        form_token = request.form.get("token", "").strip()
+        token = form_token or get_user_token()
+        if token and (not session_token or form_token):
+            payload["token"] = token
+            session_token = None
+        if not session_token and not token:
+            return render_template(
+                "actionapi.html", user_image=ADMIN_IMAGE, errors=1,
+                data="A valid Almond token is required. Supply a token or sign in again via OAuth.",
+                avatar=ADMIN_AVATAR,
+            ), 403
+    return _send_admin_api_request(json.dumps(payload), session_token)
 
 
 def _send_admin_api_request(action_str, session_token):
@@ -2094,37 +1978,23 @@ def _send_admin_api_request(action_str, session_token):
 def _render_admin_home(username, password):
     global is_container
     logger.info("Checking session page")
-    if 'login' in session:
-        if enable_login_redirect and enable_oauth:
-            tokens = session.get("tokens")
-            if tokens:
-                updated = ensure_fresh_tokens(get_provider(), tokens)
-                if updated is None:
-                    session.pop("login", None)
-                    session.pop("user", None)
-                    session.pop("tokens", None)
-                    session.clear()
-                    return redirect("/login")
-                session["tokens"] = updated
-        session['login'] = 'true'
-        session['user'] = session['user']
-        howru_state = check_service_state("howru")
-        almond_state = check_service_state("almond")
-        data = load_status_data()
-        info_data = get_status(data)
-        info = get_infostr(info_data)
+    if is_logged_in():
+        overview = get_admin_overview_snapshot()
         container = current_app.config['IS_CONTAINER']
         if (container == 'true'):
             is_container = True
         else:
             is_container = False
-        env_status = get_sys_info()
         logger.info("Rendering template admin.html")
         current_user_roles = get_session_user_roles()
-        return render_template('admin.html', version=current_version, sys_info = env_status, logo_image=ADMIN_IMAGE, username=username, password=password, roles=current_user_roles, avatar=ADMIN_AVATAR, logo=ADMIN_LOGO, almond_state=almond_state, howru_state=howru_state, status=info)
+        return render_template(
+            'admin.html', version=current_version, overview=overview,
+            sys_info=overview['environment'], logo_image=ADMIN_IMAGE,
+            username=username, roles=current_user_roles, avatar=ADMIN_AVATAR, logo=ADMIN_LOGO
+        )
     else:
         a_auth_type = current_app.config['AUTH_TYPE']
-        if enable_login_redirect and enable_oauth:
+        if oauth_redirect_configured():
             return redirect("/login")
         if (a_auth_type == "2fa"):
             return redirect('/almond/admin/login')
@@ -2138,8 +2008,10 @@ def _render_admin_home(username, password):
 
 def _render_admin_login():
     almond_img = '/static/almond.png'
-    if enable_login_redirect and enable_oauth:
+    if oauth_redirect_configured():
         return redirect("/login")
+    if str(current_app.config.get('AUTH_TYPE', '')).lower() == '2fa':
+        return redirect(url_for('auth.login'))
     logger.info("Rendering template login_a.html")
     return render_template('login_a.html', logon_image=almond_img)
 
@@ -2218,7 +2090,7 @@ def _render_admin_howru():
     add_values = list(add_values)
     available_conf = sorted(compare_lists(available_conf, add_names), key=str.lower)
     logger.info("Rendering template howruconf_a.html")
-    return render_template('howruconf_a.html', item_names=item_names, item_values=item_values, add_names=add_names, add_values=add_values, conf = api_conf, aconf=available_conf, user_image=ADMIN_IMAGE, avatar=ADMIN_AVATAR, info=info)
+    return render_template('howruconf_a.html', item_names=item_names, item_values=item_values, add_names=add_names, add_values=add_values, conf = api_conf, aconf=available_conf, user_image=HOWRU_IMAGE, avatar=ADMIN_AVATAR, info=info)
 
 
 def _render_admin_status():
@@ -2301,7 +2173,6 @@ def _render_admin_query():
 
 
 def _render_admin_action():
-    global usertoken
     load_plugins()
     item_names = []
     for x in plugins:
@@ -2312,22 +2183,13 @@ def _render_admin_action():
         item_names.append(item_name.strip())
     item_names.pop(0)
     action = request.args.get("aid")
-    get_user_token()
-    token = usertoken
-    usertoken = "None"
-
-    provider = get_session_user().get('provider', 'local')
+    provider = get_session_user().get("provider", "local")
     user_roles = get_user_roles()
     load_executable_roles()
     can_execute_action = user_has_executable_role(user_roles)
-    action_requires_execute = action in ["2", "3", "6", "7", "8", "11", "15"]
-    can_submit_action = can_execute_action or not action_requires_execute
-
-    oauth_token = None
-    if token == "None" and provider != 'local' and "tokens" in session:
-        tokens = session.get("tokens")
-        if tokens and "access_token" in tokens:
-            oauth_token = tokens["access_token"]
+    action_id = int(action) if action and action.isascii() and action.isdigit() else 0
+    can_submit_action = (action_id in READ_API_ACTIONS or is_admin(get_session_user())
+                         or (action_id in EXECUTE_API_ACTIONS and can_execute_action))
 
     logger.info("Rendering template action.html")
     return render_template(
@@ -2336,8 +2198,8 @@ def _render_admin_action():
         avatar=ADMIN_AVATAR,
         plugins=item_names,
         action=action,
-        token=token,
-        oauth_token=oauth_token,
+        token="None",
+        oauth_token=None,
         can_execute_action=can_execute_action,
         can_submit_action=can_submit_action,
         provider=provider,
@@ -2383,56 +2245,44 @@ def _render_admin_metrics():
 
 
 def _render_admin_logout():
-    almond_img = '/static/almond.png'
-    a_auth_type = current_app.config['AUTH_TYPE']
-    user = get_session_user()
-    username = user.get('username', 'unknown')
-    provider = user.get('provider', 'local')
-    logger.info(f"User {username} logged out.")
-    if user.get("provider") != "local":
-        from .howru import logout as main_logout
-        return main_logout(username)
-
-
-    session.pop('login', None)
-    session.pop('user', None)
-    if enable_login_redirect and enable_oauth:
-        return redirect("/login")
-    if (a_auth_type == "2fa"):
-        session.pop('authenticated', None)
-        logger.info("Rendering template login_fa.html")
-        return render_template('login_fa.html', logon_image=almond_img)
-    else:
-        logger.info("Rendering template login_a.html")
-        return render_template('login_a.html', logon_image=almond_img)
+    return redirect(url_for("logout"))
 
 
 def _check_admin_action_session():
-    """Return a login response when an action cannot proceed, otherwise None."""
-    if session.get('login') == 'true' and isinstance(session.get('user'), dict):
-        if enable_login_redirect and enable_oauth:
-            tokens = session.get("tokens")
-            if tokens:
-                updated = ensure_fresh_tokens(get_provider(), tokens)
-                if updated is None:
-                    return redirect("/login")
-                session["tokens"] = updated
-        session['login'] = 'true'
-        session['user'] = session['user']
-    else:
-        if enable_login_redirect and enable_oauth:
-            return redirect("/login")
-        if (request.form['action_type'] == "create_session"):
-            logger.info("Creating admin login session")
-        else:
-            a_auth_type = current_app.config['AUTH_TYPE']
-            if (a_auth_type == "2fa"):
-                return render_template('login_fa.html', logon_image=LOGIN_IMAGE)
-            elif (a_auth_type == "basic"):
-                return render_template('login_a.html', logon_image=LOGIN_IMAGE)
-            else:
-                logger.warning("Could not get auth_type. Returning to basic")
-                return render_template('login_a.html', logon_image=LOGIN_IMAGE)
+    if is_logged_in():
+        return None
+    if oauth_redirect_configured():
+        return redirect(url_for("login"))
+    if request.form.get("action_type") == "create_session":
+        return None
+    return render_template("login_a.html", logon_image=LOGIN_IMAGE), 401
+
+
+def _authorize_admin_action(action):
+    if not is_logged_in():
+        abort(401)
+    user = get_session_user()
+    if is_admin(user):
+        return
+    if action == "change_credentials" and user.get("provider") == "local":
+        if request.form.get("username", "").strip() == user.get("username"):
+            return
+    if action == "show_metrics":
+        return
+    action_id = request.form.get("action_id", type=int) if action == "actionapi" else None
+    if action_id in READ_API_ACTIONS:
+        return
+    if action == "execute_plugin" or action_id in EXECUTE_API_ACTIONS:
+        load_executable_roles()
+        if user_has_executable_role(get_user_roles()):
+            return
+    if action == "plugins" and not any(
+        field in request.form for field in ("delete_line", "edit_line", "add_line")
+    ) and "execute" in request.form:
+        load_executable_roles()
+        if user_has_executable_role(get_user_roles()):
+            return
+    abort(403)
 
 
 ADMIN_ACTION_HANDLERS = {
@@ -2472,11 +2322,34 @@ ADMIN_PAGE_HANDLERS = {
 }
 
 
+@admin_page.before_request
+def _require_completed_admin_2fa():
+    """Guard every admin endpoint, including metrics and direct action POSTs."""
+    if str(current_app.config.get('AUTH_TYPE', '')).lower() != '2fa':
+        if request.endpoint in ('admin_page.view_metrics', 'admin_page.get_metrics_api') and not is_logged_in():
+            if request.endpoint == 'admin_page.get_metrics_api':
+                return jsonify(error='Login required'), 401
+            return redirect(url_for('admin_page.index', page='metrics'))
+        return None
+    from api.auth2fa import _require_mode
+    _require_mode()
+    if request.endpoint == 'admin_page.index' and request.args.get('page') == 'logout':
+        return redirect(url_for("logout"))
+    if is_logged_in():
+        return None
+    if session.get('login') or session.get('user'):
+        session.clear()
+    if session.get('pending_2fa'):
+        return redirect(url_for('auth.verify_2fa'))
+    # The index already routes unauthenticated requests through login handling.
+    if request.endpoint == 'admin_page.index':
+        return None
+    return redirect(url_for('auth.login'))
+
+
 @admin_page.route('/almond/admin', methods=['GET', 'POST'])
 def index():
     """Initialize admin services, check the session, and dispatch the request."""
-    global auth
-    global auth_init
     global logger
     global logger_enabled
 
@@ -2495,29 +2368,23 @@ def index():
     username = ''
     password = ''
 
-    if not auth_init:
-        provider = ProviderFactory.create(auth_provider_name, enable_login_redirect, config=config)
-        set_provider(provider)
-        auth = AuthService(provider)
-        auth_init = True
-
-    if not os.path.isfile(admin_user_file):
-        headers = {"Content-Type": "application/text"}
-        print ("Invalid userfile")
-        logger.warning("Invalid userfile")
-        return make_response("Invalid userfile", 404, headers);
+    if request.method == "POST":
+        require_same_origin()
     if 'action_type' in request.form:
         response = _check_admin_action_session()
         if response is not None:
             return response
         action_type = request.form['action_type']
         if action_type == 'create_session':
-            if enable_oauth and enable_login_redirect:
+            if oauth_redirect_configured():
                 return redirect('/login')
             username, password = _create_admin_session()
+            if session.get('pending_2fa'):
+                return redirect(url_for('auth.verify_2fa'))
         else:
             handler = ADMIN_ACTION_HANDLERS.get(action_type)
             if handler is not None:
+                _authorize_admin_action(action_type)
                 return handler()
 
     if 'page' not in request.args:
@@ -2525,13 +2392,15 @@ def index():
 
     logger.info('Checking if session is alive')
     page = request.args.get('page')
-    if 'login' in session:
-        session['login'] = 'true'
-        session['user'] = session['user']
+    if is_logged_in():
+        if page in {"almond", "howru", "logs"} and not is_admin(get_session_user()):
+            abort(403)
     else:
         logger.info('No login in session. Rendering template login_a.html')
-        if enable_login_redirect and enable_oauth:
+        if oauth_redirect_configured():
             return redirect('/login')
+        if str(current_app.config.get('AUTH_TYPE', '')).lower() == '2fa':
+            return redirect(url_for('auth.login'))
         return render_template('login_a.html', logon_image=LOGIN_IMAGE)
 
     handler = ADMIN_PAGE_HANDLERS.get(page)

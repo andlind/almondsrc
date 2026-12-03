@@ -2,9 +2,19 @@
 
 #include "prometheus_metrics.h"
 
+#include <dirent.h>
+#include <errno.h>
+#include <locale.h>
+#include <malloc.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
 
 static const struct prometheus_metric prometheus_metrics[] = {
     { "pid", "process_id",
@@ -70,10 +80,10 @@ static const struct prometheus_metric prometheus_metrics[] = {
       "Involuntary context switches.", "counter", 1.0 },
 
     { "thread_count", "process_threads",
-      "Number of currently running threads.", "gauge", 1.0 },
+      "Number of live process threads.", "gauge", 1.0 },
 
     { "total_threads_since_start", "process_threads_started_total",
-      "Total threads started since application start.", "counter", 1.0 },
+      "Threads started by Almond, including the main thread.", "counter", 1.0 },
 
     { "open_file_descriptors", "process_open_file_descriptors",
       "Number of currently open file descriptors.", "gauge", 1.0 },
@@ -100,6 +110,151 @@ static const struct prometheus_metric prometheus_metrics[] = {
       "Cancelled write bytes.", "counter", 1.0 }
 };
 
+
+static pthread_mutex_t thread_total_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t threads_started = 1;
+static struct timespec started_at;
+static bool have_start_time;
+
+void almond_metrics_started(void)
+{
+    have_start_time = clock_gettime(CLOCK_MONOTONIC, &started_at) == 0;
+}
+
+int almond_thread_create(pthread_t *thread, const pthread_attr_t *attr,
+                         void *(*entry)(void *), void *argument)
+{
+    int error = pthread_create(thread, attr, entry, argument);
+    if (error == 0) {
+        pthread_mutex_lock(&thread_total_lock);
+        ++threads_started;
+        pthread_mutex_unlock(&thread_total_lock);
+    }
+    return error;
+}
+
+static void add_proc_count(json_object *status, const char *field,
+                           const char *directory, bool exclude_scan_fd)
+{
+    DIR *dir = opendir(directory);
+    if (!dir)
+        return;
+
+    char scan_fd[32] = "";
+    if (exclude_scan_fd) {
+        int fd = dirfd(dir);
+        if (fd < 0) {
+            closedir(dir);
+            return;
+        }
+        snprintf(scan_fd, sizeof(scan_fd), "%d", fd);
+    }
+
+    uint64_t count = 0;
+    struct dirent *entry;
+    errno = 0;
+    while ((entry = readdir(dir))) {
+        if (entry->d_name[0] != '.' && strcmp(entry->d_name, scan_fd) != 0)
+            ++count;
+    }
+    bool complete = errno == 0;
+    closedir(dir);
+    if (complete)
+        json_object_object_add(status, field, json_object_new_uint64(count));
+}
+
+static void add_resource_usage(json_object *status)
+{
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) != 0)
+        return;
+
+    double user_time = usage.ru_utime.tv_sec + usage.ru_utime.tv_usec / 1e6;
+    double system_time = usage.ru_stime.tv_sec + usage.ru_stime.tv_usec / 1e6;
+    json_object_object_add(status, "user_cpu_time", json_object_new_double(user_time));
+    /* Preserve the status JSON key used by existing clients. */
+    json_object_object_add(status, "system_cpu_tume", json_object_new_double(system_time));
+    json_object_object_add(status, "max_resident_set_size_kb", json_object_new_int64(usage.ru_maxrss));
+    json_object_object_add(status, "minor_page_faults", json_object_new_int64(usage.ru_minflt));
+    json_object_object_add(status, "major_page_faults", json_object_new_int64(usage.ru_majflt));
+    json_object_object_add(status, "swaps", json_object_new_int64(usage.ru_nswap));
+    json_object_object_add(status, "block_input_ops", json_object_new_int64(usage.ru_inblock));
+    json_object_object_add(status, "block_output_ops", json_object_new_int64(usage.ru_oublock));
+    json_object_object_add(status, "ipc_msgs_sent", json_object_new_int64(usage.ru_msgsnd));
+    json_object_object_add(status, "ipc_msgs_received", json_object_new_int64(usage.ru_msgrcv));
+    json_object_object_add(status, "signals_received", json_object_new_int64(usage.ru_nsignals));
+    json_object_object_add(status, "voluntary_context_switches", json_object_new_int64(usage.ru_nvcsw));
+    json_object_object_add(status, "involuntary_context_switches", json_object_new_int64(usage.ru_nivcsw));
+}
+
+static void add_memory_usage(json_object *status)
+{
+    struct mallinfo2 mi = mallinfo2();
+    json_object_object_add(status, "heap_allocated_kb", json_object_new_uint64(mi.uordblks / 1024));
+    json_object_object_add(status, "heap_total_kb", json_object_new_uint64(mi.arena / 1024));
+
+    struct rlimit stack;
+    if (getrlimit(RLIMIT_STACK, &stack) == 0 && stack.rlim_cur != RLIM_INFINITY)
+        json_object_object_add(status, "stack_size_kb", json_object_new_uint64(stack.rlim_cur / 1024));
+
+    long page_size = sysconf(_SC_PAGESIZE);
+    FILE *statm = fopen("/proc/self/statm", "re");
+    if (statm) {
+        unsigned long long pages;
+        if (page_size > 0 && fscanf(statm, "%*s %llu", &pages) == 1) {
+            uint64_t page_kb = (uint64_t)page_size / 1024;
+            if (page_kb > 0 && pages <= UINT64_MAX / page_kb)
+                json_object_object_add(status, "rss_kb", json_object_new_uint64(pages * page_kb));
+        }
+        fclose(statm);
+    }
+}
+
+static void add_io_usage(json_object *status)
+{
+    FILE *io = fopen("/proc/self/io", "re");
+    if (!io)
+        return;
+    char line[256];
+    while (fgets(line, sizeof(line), io)) {
+        char key[64];
+        unsigned long long value;
+        if (sscanf(line, "%63[^:]: %llu", key, &value) == 2)
+            json_object_object_add(status, key, json_object_new_uint64(value));
+    }
+    fclose(io);
+}
+
+json_object *collectAlmondStatus(const char *hostname, const char *version,
+                                 int plugin_count)
+{
+    json_object *status = json_object_new_object();
+    if (!status)
+        return NULL;
+
+    json_object_object_add(status, "hostname", json_object_new_string(hostname ? hostname : "unknown"));
+    json_object_object_add(status, "almond_version", json_object_new_string(version));
+    json_object_object_add(status, "pid", json_object_new_int64(getpid()));
+    json_object_object_add(status, "plugin_count", json_object_new_int(plugin_count));
+    struct timespec now;
+    if (have_start_time && clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+        double seconds = difftime(now.tv_sec, started_at.tv_sec);
+        seconds += (now.tv_nsec - started_at.tv_nsec) / 1e9;
+        json_object_object_add(status, "uptime_seconds", json_object_new_double(seconds));
+    }
+
+    pthread_mutex_lock(&thread_total_lock);
+    uint64_t total = threads_started;
+    pthread_mutex_unlock(&thread_total_lock);
+    json_object_object_add(status, "total_threads_since_start", json_object_new_uint64(total));
+    add_proc_count(status, "thread_count", "/proc/self/task", false);
+    add_proc_count(status, "open_file_descriptors", "/proc/self/fd", true);
+    add_resource_usage(status);
+    add_memory_usage(status);
+    add_io_usage(status);
+    return status;
+}
+
 static void prometheusWriteLabel(FILE *out, const char *value)
 {
     if (value == NULL)
@@ -125,12 +280,26 @@ static void prometheusWriteLabel(FILE *out, const char *value)
 
 char *writePrometheusMetrics(json_object *jobj)
 {
+    if (!jobj)
+        return NULL;
+
+    locale_t numeric_locale = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    if (numeric_locale == (locale_t)0)
+        return NULL;
+    locale_t previous_locale = uselocale(numeric_locale);
+    if (previous_locale == (locale_t)0) {
+        freelocale(numeric_locale);
+        return NULL;
+    }
+
     char *result = NULL;
     size_t result_size = 0;
-
     FILE *out = open_memstream(&result, &result_size);
-    if (out == NULL)
+    if (!out) {
+        uselocale(previous_locale);
+        freelocale(numeric_locale);
         return NULL;
+    }
 
     const char *hostname = "unknown";
     const char *version = "unknown";
@@ -151,7 +320,6 @@ char *writePrometheusMetrics(json_object *jobj)
 
     for (size_t i = 0; i < count; ++i) {
         const struct prometheus_metric *metric = &prometheus_metrics[i];
-        double value;
 
         if (!json_object_object_get_ex(jobj, metric->json_key,
                                        &value_obj)) {
@@ -163,8 +331,6 @@ char *writePrometheusMetrics(json_object *jobj)
             value_type != json_type_double) {
             continue;
         }
-
-        value = json_object_get_double(value_obj);
 
         fprintf(out, "# HELP almond_%s %s\n",
                 metric->metric_name, metric->help);
@@ -180,11 +346,25 @@ char *writePrometheusMetrics(json_object *jobj)
         fputs("\",version=\"", out);
         prometheusWriteLabel(out, version);
 
-        fprintf(out, "\"} %.17g\n\n",
-                value * metric->multiplier);
+        fputs("\"} ", out);
+        if (value_type == json_type_int && metric->multiplier == 1.0) {
+            fputs(json_object_get_string(value_obj), out);
+        } else {
+            double value = json_object_get_double(value_obj) * metric->multiplier;
+            if (isfinite(value))
+                fprintf(out, "%.17g", value);
+            else
+                fputs(isnan(value) ? "NaN" : signbit(value) ? "-Inf" : "+Inf", out);
+        }
+        fputs("\n\n", out);
     }
 
-    if (fclose(out) != 0) {
+    bool failed = ferror(out);
+    if (fclose(out) != 0)
+        failed = true;
+    uselocale(previous_locale);
+    freelocale(numeric_locale);
+    if (failed) {
         free(result);
         return NULL;
     }

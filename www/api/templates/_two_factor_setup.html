@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Set up two-factor authentication · Almond</title>
+{% include '_almond_ui.html' %}
+</head><body class="ui-auth">
+{% include '_almond_toolbar.html' %}
+<main class="content-box">
+<h1>Set up two-factor authentication</h1>
+<p>Scan this QR code with your authenticator app for <strong>{{ username }}</strong>.</p>
+<p style="text-align:center"><img src="{{ url_for('auth.qr_code', username=username) }}" alt="Authenticator setup QR code" style="max-width:260px;background:white;padding:12px"></p>
+<details><summary>Enter the details manually</summary>
+<p>Issuer: <strong>{{ issuer }}</strong></p><p>Account: <strong>{{ username }}</strong></p><p>Secret: <code style="overflow-wrap:anywhere">{{ user_secret }}</code></p>
+<p>Type: time-based · 6 digits · 30 seconds</p></details>
+<p>Continue and enter a code from the app to finish setup.</p>
+<a class="btn" href="{{ url_for('auth.verify_2fa') }}">Continue to verification</a>
+</main></body></html>

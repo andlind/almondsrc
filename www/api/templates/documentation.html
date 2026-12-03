@@ -1,5 +1,8 @@
+<!DOCTYPE html>
 <html lang="en">
 <head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta charset="utf-8">
     <title>Almond Documentation</title>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet">
     <style>
@@ -81,8 +84,10 @@
             text-align: center;
         }
     </style>
+{% include '_almond_ui.html' %}
 </head>
 <body>
+{% include '_almond_toolbar.html' %}
     <button class="toggle-btn">Toggle Theme</button>
     <p align="center"><img src="{{ user_image }}" alt="User Image" class="logo"></p>
                 <p align="center"><h1>Documentation</h1></p>

@@ -1,6 +1,9 @@
 #ifndef ALMOND_LOGGER_H
 #define ALMOND_LOGGER_H
 
+#include <stdbool.h>
+#include <sys/stat.h>
+
 typedef enum LogLevel {
     LOG_INFO = 0,
     LOG_WARNING = 1,
@@ -8,11 +11,16 @@ typedef enum LogLevel {
     LOG_DEBUG = 3
 } LogLevel;
 
-extern void initLogger();
-extern void flushLog();
-extern void closeLog();
-extern void destroy_log_mutex();
+int openLog(const char *directory);
+void setLogToStdout(bool enabled);
+int statLog(struct stat *status);
+/* On success the caller owns the returned path to the previous log. */
+char *rotateLog(void);
+void initLogger(void);
+void flushLog(void);
+void closeLog(void);
 void cleanupLogger(void);
-extern void writeLog(const char *message, LogLevel level, int startup);
+void destroy_log_mutex(void);
+void writeLog(const char *message, LogLevel level, int startup);
 
-#endif //ALMOND_ LOGGER_H
+#endif

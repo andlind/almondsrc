@@ -1,332 +1,337 @@
 #define _GNU_SOURCE
-#include <stdbool.h>
-#include <stdint.h>
-#include <string.h>
-#include <strings.h>     // strcasecmp
-#include <stdlib.h>
-#include <openssl/bio.h>
-#include <openssl/evp.h>
-#include <openssl/buffer.h>
+#include "jwt_validate.h"
+
 #include <jwt.h>
 #include <json-c/json.h>
-#include "jwt_validate.h"
-#include "logger.h"      // writeLog()
-#include "configuration.h"   
+#include <math.h>
+#include <openssl/buffer.h>
+#include <openssl/err.h>
+#include <openssl/pem.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
 
-// simple base64url -> base64 in-place
-static void b64url_to_b64(char *s) {
-    for (char *p = s; *p; p++) {
-        if (*p == '-') *p = '+';
-        else if (*p == '_') *p = '/';
-    }
-    int len = strlen(s);
-    int pad = len % 4;
-    if (pad == 2) strcat(s, "==");
-    else if (pad == 3) strcat(s, "=");
-}
+#include "logger.h"
 
-// decode base64 (no newlines) using OpenSSL BIO
-static int b64_decode(const char *in, unsigned char *out, size_t out_size) {
-    BIO *b64 = BIO_new(BIO_f_base64());
-    if (!b64) return -1;
-    BIO *source = BIO_new_mem_buf(in, -1);
-    if (!source) { BIO_free(b64); return -1; }
-    BIO_set_flags(b64, BIO_FLAGS_BASE64_NO_NL);
-    BIO *bio = BIO_push(b64, source);
-    int len = BIO_read(bio, out, (int)out_size);
-    BIO_free_all(bio);
-    return len;
-}
+enum iam_provider { IAM_KEYCLOAK, IAM_ENTRA, IAM_INVALID };
 
-int jwt_check_roles(struct json_object *payload,
-                    char **acceptedRoles,
-                    int acceptedCount)
+static enum iam_provider configured_provider = IAM_KEYCLOAK;
+static char *configured_scope;
+static char *next_key_file;
+
+static struct {
+    enum iam_provider provider;
+    char *issuer;
+    char *audience;
+    char *scope;
+    char **roles;
+    size_t role_count;
+    bool require_roles;
+    char *keys[2];
+} policy;
+
+static bool configured(const char *value)
 {
-    struct json_object *resource_access = NULL;
-    if (!json_object_object_get_ex(payload, "resource_access", &resource_access))
-        return 0;
+    return value && *value && strcasecmp(value, "none") != 0;
+}
 
-    struct json_object *client_obj = NULL;
-    if (!json_object_object_get_ex(resource_access, "almond-api", &client_obj))
-        return 0;
+void process_iam_provider(ConfVal value)
+{
+    if (value.strval && strcmp(value.strval, "keycloak") == 0)
+        configured_provider = IAM_KEYCLOAK;
+    else if (value.strval && strcmp(value.strval, "entra") == 0)
+        configured_provider = IAM_ENTRA;
+    else
+        configured_provider = IAM_INVALID;
+}
 
-    struct json_object *roles = NULL;
-    if (!json_object_object_get_ex(client_obj, "roles", &roles))
-        return 0;
+static void set_option(char **destination, const char *value)
+{
+    char *copy = configured(value) ? strdup(value) : NULL;
+    if (configured(value) && !copy) {
+        config_report_error("Could not allocate IAM configuration.");
+        return;
+    }
+    free(*destination);
+    *destination = copy;
+}
 
-    if (!json_object_is_type(roles, json_type_array))
-        return 0;
+void process_iam_required_scope(ConfVal value)
+{
+    set_option(&configured_scope, value.strval);
+}
 
-    int roleCount = json_object_array_length(roles);
+void process_iam_next_public_key_file(ConfVal value)
+{
+    set_option(&next_key_file, value.strval);
+}
 
-    for (int i = 0; i < roleCount; i++) {
-        struct json_object *roleObj = json_object_array_get_idx(roles, i);
-        if (!json_object_is_type(roleObj, json_type_string))
-            continue;
+static char *read_rsa_public_key(const char *path)
+{
+    FILE *file = fopen(path, "re");
+    if (!file)
+        return NULL;
 
-        const char *role = json_object_get_string(roleObj);
+    EVP_PKEY *key = PEM_read_PUBKEY(file, NULL, NULL, NULL);
+    fclose(file);
+    char *pem = NULL;
+    if (key && EVP_PKEY_base_id(key) == EVP_PKEY_RSA && EVP_PKEY_bits(key) >= 2048) {
+        BIO *buffer = BIO_new(BIO_s_mem());
+        BUF_MEM *data;
+        if (buffer && PEM_write_bio_PUBKEY(buffer, key) == 1) {
+            BIO_get_mem_ptr(buffer, &data);
+            pem = strndup(data->data, data->length);
+        }
+        BIO_free(buffer);
+    }
+    EVP_PKEY_free(key);
+    ERR_clear_error();
+    return pem;
+}
 
-        for (int j = 0; j < acceptedCount; j++) {
-            if (strcmp(role, acceptedRoles[j]) == 0) {
-                return 1; // match found
-            }
+static void clear_policy(void)
+{
+    free(policy.issuer);
+    free(policy.audience);
+    free(policy.scope);
+    for (size_t i = 0; i < policy.role_count; ++i)
+        free(policy.roles[i]);
+    free(policy.roles);
+    free(policy.keys[0]);
+    free(policy.keys[1]);
+    memset(&policy, 0, sizeof(policy));
+}
+
+void jwt_initialize(void)
+{
+    if (!configured(iam_public_key_file)) {
+        if (next_key_file)
+            writeLog("IAM requires almond.iamPublicKeyFile to enable bearer authentication.", LOG_ERROR, 1);
+        return;
+    }
+
+    if (!configured(iam_issuer) || !configured(iam_aud) ||
+        configured_provider == IAM_INVALID) {
+        writeLog("IAM disabled: configure the issuer, audience and a supported provider.", LOG_ERROR, 1);
+        return;
+    }
+    if ((configured_scope && strpbrk(configured_scope, " \t\r\n")) ||
+        (configured_provider == IAM_ENTRA && !configured_scope && iam_roles_count == 0) ||
+        (configured_provider == IAM_KEYCLOAK && enableIamRoles && iam_roles_count == 0)) {
+        writeLog("IAM disabled: configure the required scope or accepted roles for the provider.", LOG_ERROR, 1);
+        return;
+    }
+
+    policy.provider = configured_provider;
+    policy.require_roles = enableIamRoles;
+    policy.issuer = strdup(iam_issuer);
+    policy.audience = strdup(iam_aud);
+    policy.scope = configured_scope ? strdup(configured_scope) : NULL;
+
+    if (!policy.issuer || !policy.audience || (configured_scope && !policy.scope))
+        goto memory_error;
+    if (iam_roles_count > 0) {
+        policy.roles = calloc((size_t)iam_roles_count, sizeof(*policy.roles));
+        if (!policy.roles)
+            goto memory_error;
+        for (int i = 0; i < iam_roles_count; ++i) {
+            char *role = strdup(iam_roles_accepted[i]);
+            if (!role)
+                goto memory_error;
+            policy.roles[policy.role_count++] = role;
         }
     }
 
-    return 0; // no accepted role found
+    policy.keys[0] = read_rsa_public_key(iam_public_key_file);
+    if (next_key_file)
+        policy.keys[1] = read_rsa_public_key(next_key_file);
+    if (!policy.keys[0] || (next_key_file && !policy.keys[1])) {
+        writeLog("IAM disabled: the configured signing keys must be RSA public PEM files of at least 2048 bits.",
+                 LOG_ERROR, 1);
+        clear_policy();
+    }
+    return;
+
+memory_error:
+    writeLog("IAM disabled: could not initialize bearer policy.", LOG_ERROR, 1);
+    clear_policy();
 }
 
-int validate_jwt(const char *token,
-                 const char *pubkey_pem,
-                 char *out_username,
-                 size_t username_len,
-                 char *out_fullname,
-                 size_t fullname_len)
+void jwt_shutdown(void)
+{
+    clear_policy();
+    free(configured_scope);
+    configured_scope = NULL;
+    free(next_key_file);
+    next_key_file = NULL;
+}
+
+static json_object *member(json_object *object, const char *name)
+{
+    json_object *value = NULL;
+    json_object_object_get_ex(object, name, &value);
+    return value;
+}
+
+static const char *claim_string(json_object *value)
+{
+    if (!json_object_is_type(value, json_type_string))
+        return NULL;
+    const char *string = json_object_get_string(value);
+    return strlen(string) == (size_t)json_object_get_string_len(value) ? string : NULL;
+}
+
+static bool equals(json_object *value, const char *expected)
+{
+    const char *string = claim_string(value);
+    return string && strcmp(string, expected) == 0;
+}
+
+static bool allowed_audience(json_object *audience)
+{
+    if (!json_object_is_type(audience, json_type_array))
+        return equals(audience, policy.audience);
+    bool matched = false;
+    for (size_t i = 0; i < json_object_array_length(audience); ++i) {
+        const char *value = claim_string(json_object_array_get_idx(audience, i));
+        if (!value || !*value)
+            return false;
+        matched |= strcmp(value, policy.audience) == 0;
+    }
+    return matched;
+}
+
+static bool numeric_date(json_object *value, double *seconds)
+{
+    if (!json_object_is_type(value, json_type_int) &&
+        !json_object_is_type(value, json_type_double))
+        return false;
+    *seconds = json_object_get_double(value);
+    return isfinite(*seconds);
+}
+
+static bool valid_timestamps(json_object *claims)
+{
+    time_t now = time(NULL);
+    double timestamp;
+    if (now == (time_t)-1 ||
+        !numeric_date(member(claims, "exp"), &timestamp) || timestamp <= (double)now)
+        return false;
+
+    json_object *value = NULL;
+    if (json_object_object_get_ex(claims, "nbf", &value) &&
+        (!numeric_date(value, &timestamp) || timestamp > (double)now))
+        return false;
+
+    /* Allow the issuer's clock to be up to 60 seconds ahead for iat. */
+    return !json_object_object_get_ex(claims, "iat", &value) ||
+        (numeric_date(value, &timestamp) && timestamp <= (double)now + 60.0);
+}
+
+static bool allowed_role(json_object *roles)
+{
+    if (!json_object_is_type(roles, json_type_array))
+        return false;
+
+    for (size_t i = 0; i < json_object_array_length(roles); ++i) {
+        const char *role = claim_string(json_object_array_get_idx(roles, i));
+        if (!role || !*role)
+            continue;
+        for (size_t j = 0; j < policy.role_count; ++j) {
+            if (strcmp(role, policy.roles[j]) == 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool allowed_scope(const char *scopes)
+{
+    if (!scopes || !policy.scope)
+        return false;
+
+    size_t required_length = strlen(policy.scope);
+    while (*scopes) {
+        scopes += strspn(scopes, " ");
+        size_t length = strcspn(scopes, " ");
+        if (length == required_length && memcmp(scopes, policy.scope, length) == 0)
+            return true;
+        scopes += length;
+    }
+    return false;
+}
+
+static bool allowed_permissions(json_object *claims)
+{
+    if (policy.provider == IAM_ENTRA) {
+        json_object *scopes = NULL;
+        if (json_object_object_get_ex(claims, "scp", &scopes))
+            return allowed_scope(claim_string(scopes));
+        return equals(member(claims, "idtyp"), "app") &&
+            allowed_role(member(claims, "roles"));
+    }
+
+    if (!policy.require_roles)
+        return true;
+    json_object *resources = member(claims, "resource_access");
+    json_object *client = member(resources, "almond-api");
+    return allowed_role(member(client, "roles"));
+}
+
+static jwt_t *verify_signature(const char *token)
 {
     jwt_t *jwt = NULL;
-
-    // 1) Verify signature using libjwt
-    if (jwt_decode(&jwt,
-                   token,
-                   (const unsigned char *)pubkey_pem,
-                   strlen(pubkey_pem)) != 0) {
-        writeLog("JWT signature verification failed", 1, 0);
-        return 0;
-    }
-
-    // 2) Extract payload (middle part)
-    const char *dot1 = strchr(token, '.');
-    const char *dot2 = dot1 ? strchr(dot1 + 1, '.') : NULL;
-    if (!dot1 || !dot2) {
-        writeLog("Invalid JWT format", 1, 0);
-        jwt_free(jwt);
-        return 0;
-    }
-
-    size_t payload_len = (size_t)(dot2 - (dot1 + 1));
-    /* Base64url padding can append up to two '=' characters. */
-    if (payload_len > SIZE_MAX - 5 || payload_len > 8192) {
-        jwt_free(jwt);
-        return 0;
-    }
-    char *payload_b64 = malloc(payload_len + 5);
-    if (!payload_b64) {
-        jwt_free(jwt);
-        return 0;
-    }
-    memcpy(payload_b64, dot1 + 1, payload_len);
-    payload_b64[payload_len] = '\0';
-    b64url_to_b64(payload_b64);
-
-    unsigned char decoded[4096];
-    int decoded_len = b64_decode(payload_b64, decoded, sizeof(decoded) - 1);
-    free(payload_b64);
-
-    if (decoded_len <= 0) {
-        writeLog("Failed to decode JWT payload", 1, 0);
-        jwt_free(jwt);
-        return 0;
-    }
-    decoded[decoded_len] = '\0';
-
-    // 3) Parse JSON payload
-    struct json_object *payload = json_tokener_parse((char *)decoded);
-    if (!payload) {
-        writeLog("Invalid JWT payload JSON", 1, 0);
-        jwt_free(jwt);
-        return 0;
-    }
-
-    time_t now = time(NULL);
-
-    // 4) Validate exp
-    struct json_object *exp_obj = NULL;
-    if (json_object_object_get_ex(payload, "exp", &exp_obj)) {
-        time_t exp = json_object_get_int64(exp_obj);
-        if (now > exp) {
-            writeLog("JWT expired", 1, 0);
-            json_object_put(payload);
-            jwt_free(jwt);
-            return 0;
-        }
-    }
-
-    // 5) Validate nbf
-    struct json_object *nbf_obj = NULL;
-    if (json_object_object_get_ex(payload, "nbf", &nbf_obj)) {
-        time_t nbf = json_object_get_int64(nbf_obj);
-        if (now < nbf) {
-            writeLog("JWT not yet valid (nbf)", 1, 0);
-            json_object_put(payload);
-            jwt_free(jwt);
-            return 0;
-        }
-    }
-
-    // 6) Validate iat
-    struct json_object *iat_obj = NULL;
-    if (json_object_object_get_ex(payload, "iat", &iat_obj)) {
-        time_t iat = json_object_get_int64(iat_obj);
-        if (iat > now + 60) {  // allow small clock skew
-            writeLog("JWT issued in the future (iat)", 1, 0);
-            json_object_put(payload);
-            jwt_free(jwt);
-            return 0;
-        }
-    }
-
-    // 7) Validate issuer (iss)
-    if (iam_issuer && strcmp(iam_issuer, "") != 0) {
-        struct json_object *iss_obj = NULL;
-        if (!json_object_object_get_ex(payload, "iss", &iss_obj) ||
-            !json_object_is_type(iss_obj, json_type_string)) {
-            writeLog("JWT missing or invalid 'iss'", 1, 0);
-            json_object_put(payload);
-            jwt_free(jwt);
-            return 0;
-        }
-        const char *iss = json_object_get_string(iss_obj);
-        if (strcmp(iss, iam_issuer) != 0) {
-            writeLog("JWT issuer mismatch", 1, 0);
-            json_object_put(payload);
-            jwt_free(jwt);
-            return 0;
-        }
-    }
-
-    /* // 8) Validate audience (aud)
-    int aud_ok = 1;
-    if (enableIamAud && iam_aud && strcmp(iam_aud, "") != 0 &&
-        strcasecmp(iam_aud, "none") != 0) {
-
-        struct json_object *aud_obj = NULL;
-        if (!json_object_object_get_ex(payload, "aud", &aud_obj)) {
-            writeLog("JWT missing 'aud'", 1, 0);
-            aud_ok = 0;
-        } else if (json_object_is_type(aud_obj, json_type_string)) {
-            const char *aud_str = json_object_get_string(aud_obj);
-            aud_ok = (strcmp(aud_str, iam_aud) == 0);
-        } else if (json_object_is_type(aud_obj, json_type_array)) {
-            aud_ok = 0;
-            int len = json_object_array_length(aud_obj);
-            for (int i = 0; i < len; i++) {
-                struct json_object *elem = json_object_array_get_idx(aud_obj, i);
-                if (json_object_is_type(elem, json_type_string)) {
-                    const char *val = json_object_get_string(elem);
-                    if (strcmp(val, iam_aud) == 0) {
-                        aud_ok = 1;
-                        break;
-                    }
-                }
-            }
-        } else {
-            writeLog("JWT 'aud' has unsupported type", 1, 0);
-            aud_ok = 0;
-        }
-    }
-
-    if (!aud_ok) {
-        writeLog("JWT audience/azp validation failed", 1, 0);
-        json_object_put(payload);
-        jwt_free(jwt);
-        return 0;
-    }*/
-
-    // 8) Validate audience (aud or azp)
-    int aud_ok = 1;
-
-    if (enableIamAud && iam_aud && strcmp(iam_aud, "") != 0 && strcasecmp(iam_aud, "none") != 0) {
-	struct json_object *aud_obj = NULL;
-
-	// First try: "aud"
-	if (json_object_object_get_ex(payload, "aud", &aud_obj)) {
-		if (json_object_is_type(aud_obj, json_type_string)) {
-			const char *aud_str = json_object_get_string(aud_obj);
-			aud_ok = (strcmp(aud_str, iam_aud) == 0);
-		} else if (json_object_is_type(aud_obj, json_type_array)) {
-			aud_ok = 0;
-			int len = json_object_array_length(aud_obj);
-			for (int i = 0; i < len; i++) {
-				struct json_object *elem = json_object_array_get_idx(aud_obj, i);
-				if (json_object_is_type(elem, json_type_string)) {
-    					const char *val = json_object_get_string(elem);
-    					if (strcmp(val, iam_aud) == 0) {
-						aud_ok = 1;
-						break;
-    					}
-				}
-			}
-		} else {
-			writeLog("JWT 'aud' has unsupported type", 1, 0);
-			aud_ok = 0;
-		}
-	} else {
-		// No "aud" claim — fallback to "azp"
-		struct json_object *azp_obj = NULL;
-		if (json_object_object_get_ex(payload, "azp", &azp_obj) && json_object_is_type(azp_obj, json_type_string)) {
-			const char *azp = json_object_get_string(azp_obj);
-			aud_ok = (strcmp(azp, iam_aud) == 0);
-			if (!aud_ok) {
-				writeLog("JWT azp mismatch", 1, 0);
-			}
-		} else {
-			writeLog("JWT missing both 'aud' and 'azp'", 1, 0);
-			aud_ok = 0;
-		}
-	}
-    }
-
-    if (!aud_ok) {
-	writeLog("JWT audience/azp validation failed", 1, 0);
-	json_object_put(payload);
-	jwt_free(jwt);
-	return 0;
-    }
-
-    if (enableIamRoles) {
-	if (!jwt_check_roles(payload, iam_roles_accepted, iam_roles_count)) {
-        	writeLog("IAM role check failed — user lacks required role", 1, 0);
-        	json_object_put(payload);
-        	jwt_free(jwt);
-       		 return 0;
-    	}
-	writeLog("IAM role check passed — user has required role", 0, 0);
-    }
-
-
-    // 9) Extract username (sub)
-    struct json_object *sub_obj = NULL;
-    if (json_object_object_get_ex(payload, "sub", &sub_obj) &&
-        json_object_is_type(sub_obj, json_type_string)) {
-
-        const char *username = json_object_get_string(sub_obj);
-
-        snprintf(out_username, username_len, "%s", username);
-
-        char logbuf[256];
-        snprintf(logbuf, sizeof(logbuf), "JWT validated for user: %s", username);
-        writeLog(logbuf, 0, 0);
-
-    } else {
-        writeLog("JWT missing 'sub' (username)", 1, 0);
-        json_object_put(payload);
-        jwt_free(jwt);
-        return 0;
-    }
-
-    // fullname optional
-    if (out_fullname && fullname_len > 0) {
-        struct json_object *name_obj = NULL;
-        if (json_object_object_get_ex(payload, "name", &name_obj) &&
-            json_object_is_type(name_obj, json_type_string)) {
-            snprintf(out_fullname, fullname_len,
-                     "%s", json_object_get_string(name_obj));
-        } else {
-            out_fullname[0] = '\0';
-        }
-    }
-
-    json_object_put(payload);
+    /* libjwt 1.x can report JWT_ALG_NONE on an unverified object.
+     * Read the header and enforce the expected algorithm before verifying. */
+    if (jwt_decode(&jwt, token, NULL, 0) != 0)
+        return NULL;
+    const char *algorithm = jwt_get_header(jwt, "alg");
+    bool allowed = algorithm && strcmp(algorithm, "RS256") == 0;
     jwt_free(jwt);
-    return 1;
+    if (!allowed)
+        return NULL;
+
+    for (size_t i = 0; i < sizeof(policy.keys) / sizeof(policy.keys[0]); ++i) {
+        const char *key = policy.keys[i];
+        jwt = NULL;
+        if (key && jwt_decode(&jwt, token, (const unsigned char *)key,
+                              (int)strlen(key)) == 0) {
+            if (jwt_get_alg(jwt) == JWT_ALG_RS256)
+                return jwt;
+            jwt_free(jwt);
+        }
+    }
+    return NULL;
+}
+
+bool validate_jwt(const char *token, char *subject, size_t subject_size)
+{
+    if (!subject || subject_size == 0)
+        return false;
+    subject[0] = '\0';
+    if (!policy.keys[0] || !token || !*token || strnlen(token, 65537) > 65536)
+        return false;
+
+    jwt_t *jwt = verify_signature(token);
+    if (!jwt)
+        return false;
+
+    char *json = jwt_get_grants_json(jwt, NULL);
+    jwt_free(jwt);
+    if (!json)
+        return false;
+
+    json_object *claims = json_tokener_parse(json);
+    free(json);
+    const char *identity = claim_string(member(claims, "sub"));
+    bool valid = identity && *identity && strlen(identity) < subject_size &&
+        equals(member(claims, "iss"), policy.issuer) &&
+        allowed_audience(member(claims, "aud")) &&
+        valid_timestamps(claims) && allowed_permissions(claims);
+    if (valid)
+        memcpy(subject, identity, strlen(identity) + 1);
+    json_object_put(claims);
+    return valid;
 }

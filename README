@@ -124,9 +124,13 @@ ________________________________________________________________________________
    Make sure everyting is clean between builds, running autoreconf -fi
    Other than that is just to run the regular configure, make, make install commands.
    Configure can be run in three ways:
-   ./configure --prefix=/opt/almond		 	standard installation of Almond with Kafka support
-   ./configure --prefix=/opt/almond --enable-avro	installs Almond with avro support for Kafka
-   ./configure --prefix=/opt/almond --disable-kafka	installs a minimal Almond without support for Kafka
+   ./configure --prefix=/opt/almond --sysconfdir=/etc		 	standard installation of Almond with Kafka support
+   ./configure --prefix=/opt/almond --sysconfdir=/etc --enable-avro	installs Almond with avro support for Kafka
+   ./configure --prefix=/opt/almond --sysconfdir=/etc --disable-kafka	installs a minimal Almond without support for Kafka
+
+   You can also build Almond static, but you must ensure all required static .a libraries must be installed.
+   Missing metadata or dependencies should produce a configure error; STATIC_LIBS and STATIC_EXTRA_LIBS allow manual overrides.
+   ./configure --enable-static --prefix /opt/almond --sysconfdir=/etc --enable-avro
 
 6. PLUGIN NOTICE
    Some plugins installed by default will have their own prerequisites such as Python and Perl with

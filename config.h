@@ -32,10 +32,10 @@
 /* #undef HAVE_LIBAVRO */
 
 /* Define to 1 if you have the `rdkafka' library (-lrdkafka). */
-/* #undef HAVE_LIBRDKAFKA */
+#define HAVE_LIBRDKAFKA 1
 
 /* Define to 1 if you have the <librdkafka/rdkafka.h> header file. */
-/* #undef HAVE_LIBRDKAFKA_RDKAFKA_H */
+#define HAVE_LIBRDKAFKA_RDKAFKA_H 1
 
 /* Define to 1 if you have the <libserdes/serdes-avro.h> header file. */
 /* #undef HAVE_LIBSERDES_SERDES_AVRO_H */
@@ -146,7 +146,7 @@
 #define PACKAGE_NAME "almond"
 
 /* Define to the full name and version of this package. */
-#define PACKAGE_STRING "almond 26.3.1"
+#define PACKAGE_STRING "almond 26.4.1"
 
 /* Define to the one symbol short name of this package. */
 #define PACKAGE_TARNAME "almond"
@@ -155,7 +155,7 @@
 #define PACKAGE_URL ""
 
 /* Define to the version of this package. */
-#define PACKAGE_VERSION "26.3.1"
+#define PACKAGE_VERSION "26.4.1"
 
 /* Define to 1 if you have the ANSI C header files. */
 #define STDC_HEADERS 1
@@ -164,10 +164,10 @@
 /* #undef USE_AVRO */
 
 /* Disable KAFKA support */
-#define USE_MINIMAL 1
+/* #undef USE_MINIMAL */
 
 /* Version number of package */
-#define VERSION "26.3.1"
+#define VERSION "26.4.1"
 
 /* Define for Solaris 2.5.1 so the uint32_t typedef from <sys/synch.h>,
    <pthread.h>, or <semaphore.h> is not used. If the typedef were allowed, the

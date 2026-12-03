@@ -1,15 +1,19 @@
 {% include 'head.html' %}	
 <p align="center"><img src="{{ logo_image }}" alt="User Image"></p>
 	<hr size="1">
-        <h1>Select log file</h1>
-	<table style="margin-left:auto;margin-right:auto;border=1px solid green; text-align:center" width="75%">
+ 	<h1 style="display: flex !important;
+           justify-content: center !important;
+           width: 100% !important;">
+   	 Select log file 
+	</h1>
+        <table class="styled-table compact-selection-table">
 		<form name="logSelection" method="post" action="/almond/admin">
 			<input type="hidden" name="page" value="logs">
 			<input type="hidden" name="action_type" value="show_log">
 		<tr style="text-align:center">
                         <td>
-				<select name="logfile" width="300px">
-					<option value="-1" SELECTED>Available log files</option>
+				<select name="logfile" width="300px" required>
+					<option value="-1" disabled selected>Available log files</option>
 				{% for f in logfiles %}
     					<option value="{{ f }}">{{ f }}</option>
 				{% endfor %}
@@ -29,5 +33,5 @@
                 </tr>
 		</form>
 	</table>
-	<p>&nbsp;</p>
+	
 {% include 'foot.html' %}
