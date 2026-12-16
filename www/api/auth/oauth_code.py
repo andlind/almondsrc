@@ -4,6 +4,7 @@ import base64
 import hashlib
 import logging
 import os
+import re
 import secrets
 import time
 from urllib.parse import quote_plus, urlencode, urlsplit
@@ -19,9 +20,11 @@ HTTP_TIMEOUT = (3, 5)
 
 class OAuthCodeFlow(AuthProvider):
     token_auth_method = "client_secret_post"
+    login_scope = "openid profile"
+    almond_bearer_enabled = True
 
     def __init__(self, auth_url, token_url, client_id, client_secret, redirect_uri, *,
-                 issuer, jwks_url):
+                 issuer, jwks_url, almond_scope=None, almond_audience=None):
         self.auth_url = auth_url
         self.token_url = token_url
         self.client_id = client_id
@@ -29,6 +32,10 @@ class OAuthCodeFlow(AuthProvider):
         self.redirect_uri = redirect_uri
         self.issuer = issuer
         self.jwks_url = jwks_url
+        if almond_scope is not None and not re.fullmatch(r"[\x21\x23-\x5b\x5d-\x7e]+", almond_scope):
+            raise ValueError("Configure a single OAuth scope for the Almond API")
+        self.almond_scope = almond_scope
+        self.almond_audience = almond_audience
         for url in (auth_url, token_url, redirect_uri, issuer, jwks_url):
             parts = urlsplit(url or "")
             if not parts.hostname or parts.username is not None or (
@@ -43,8 +50,14 @@ class OAuthCodeFlow(AuthProvider):
         challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
         return verifier, challenge
 
+    @property
+    def almond_token_binding(self):
+        if self.almond_scope:
+            return [self.issuer, self.client_id, self.almond_scope, self.almond_audience]
+        return None
+
     def build_auth_redirect(self, state, challenge, nonce):
-        return self.auth_url + "?" + urlencode({
+        params = {
             "response_type": "code",
             "client_id": self.client_id,
             "redirect_uri": self.redirect_uri,
@@ -53,7 +66,10 @@ class OAuthCodeFlow(AuthProvider):
             "nonce": nonce,
             "code_challenge": challenge,
             "code_challenge_method": "S256",
-        })
+        }
+        if self.almond_audience:
+            params["audience"] = self.almond_audience
+        return self.auth_url + "?" + urlencode(params)
 
     def _exchange(self, data):
         auth = None
@@ -129,4 +145,6 @@ class OAuthCodeFlow(AuthProvider):
         return redirect_to
 
     def get_scope(self):
-        return "openid profile"
+        if self.almond_scope:
+            return f"{self.login_scope} {self.almond_scope}"
+        return self.login_scope

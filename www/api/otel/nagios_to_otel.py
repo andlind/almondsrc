@@ -37,14 +37,8 @@ def parse_perfdata(perf_string):
 # Metric Type Inference
 # ---------------------------------------------------------
 
-#def infer_metric_type(name, unit):
 #    # Heuristics
-#    if unit in ["%", "ms", "s", "us"]:
-#        return "gauge"
-#    if name in ["load1", "load5", "load15"]:
-#        return "gauge"
 #    # Default fallback
-#    return "gauge"
 
 def infer_metric_type(name, unit):
     lname = name.lower()

@@ -1,3 +1,5 @@
+import os
+
 from api.auth.keycloak import KeycloakProvider
 from api.auth.entra import EntraIDProvider
 from api.auth.okta import OktaProvider
@@ -30,7 +32,7 @@ class ProviderFactory:
 
         if provider_name == "okta":
             return OktaProvider(
-                domain=config.OKTA_DOMAIN,
+                domain=os.environ.get("OKTA_DOMAIN") or getattr(config, "OKTA_DOMAIN", None),
                 client_id=config.PROVIDER_CLIENT_ID,
                 client_secret=config.PROVIDER_CLIENT_SECRET,
                 redirect_uri=config.PROVIDER_REDIRECT_URI
@@ -38,14 +40,13 @@ class ProviderFactory:
 
         if provider_name == "auth0":
             return Auth0Provider(
-                domain=config.AUTH0_DOMAIN,
+                domain=os.environ.get("AUTH0_DOMAIN") or getattr(config, "AUTH0_DOMAIN", None),
                 client_id=config.PROVIDER_CLIENT_ID,
                 client_secret=config.PROVIDER_CLIENT_SECRET,
                 redirect_uri=config.PROVIDER_REDIRECT_URI
             )
 
         if provider_name == "local":
-            #return LocalProvider()
             return LocalProvider(users_file=config.LOCAL_USERS)
 
         raise ValueError(f"Unknown provider: {provider_name}")

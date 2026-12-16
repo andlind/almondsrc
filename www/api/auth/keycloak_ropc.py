@@ -19,8 +19,6 @@ class KeycloakROPC(AuthProvider):
         }
 
         resp = requests.post(self.token_url, data=data)
-        #print("Status:", resp.status_code)
-        #print("Body:", resp.text)
         if resp.status_code == 200:
             return resp.json()
 

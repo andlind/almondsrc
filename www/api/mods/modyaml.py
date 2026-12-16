@@ -43,8 +43,6 @@ def main():
     with open(yaml_file, 'w') as yaml_f:
         yaml.dump(data, yaml_f)
 
-    #with open(yaml_file, 'r') as yaml_f:
-    #    print(yaml_f.read())
 
 if __name__ == '__main__':
     main()
