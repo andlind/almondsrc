@@ -3,6 +3,7 @@
 #include "api_request_state.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -24,9 +25,9 @@
 #include "prometheus_metrics.h"
 
 enum {
-    API_IO_WORKERS = 4,
-    API_CONNECTION_QUEUE = 32,
-    API_COMMAND_QUEUE = 16,
+    API_IO_WORKERS = 16,
+    API_CONNECTION_QUEUE = 64,
+    API_COMMAND_QUEUE = 32,
     API_IO_DEADLINE_MS = 5000,
     API_MAX_REQUEST_BYTES = 1024 * 1024
 };
@@ -45,6 +46,12 @@ struct ApiRequest {
     json_object *body;
     char jwt_user[256];
     char *response;
+    bool prometheus_response;
+};
+
+struct QueuedSocket {
+    int fd;
+    int64_t accepted_ms;
 };
 
 struct ApiServer {
@@ -56,7 +63,8 @@ struct ApiServer {
     size_t request_limit;
     const char *version;
     AlmondApiDispatch dispatch;
-    int sockets[API_CONNECTION_QUEUE];
+    AlmondApiReadOnly is_read_only;
+    struct QueuedSocket sockets[API_CONNECTION_QUEUE];
     size_t socket_head;
     size_t socket_count;
     struct ApiRequest *commands[API_COMMAND_QUEUE];
@@ -471,32 +479,54 @@ static bool queue_command(struct ApiServer *server, struct ApiRequest *request)
     return queued;
 }
 
-static void handle_client(struct ApiServer *server, int fd)
+/* Sends the dispatcher result and releases the request. */
+static void finish_request(struct ApiRequest *request)
+{
+    if (request->response)
+        send_response(request, "200 OK",
+                      request->prometheus_response ? metrics_type : json_content_type,
+                      request->response);
+    else
+        send_response(request, "500 Internal Server Error", json_content_type, server_error);
+    close_request(request);
+}
+
+/* The I/O deadline starts when the connection was accepted, so time spent waiting in the queue counts. */
+static void handle_client(struct ApiServer *server, struct QueuedSocket queued)
 {
     struct ApiRequest *request = calloc(1, sizeof *request);
     if (!request) {
-        close(fd);
+        close(queued.fd);
         return;
     }
-    request->fd = fd;
+    request->fd = queued.fd;
+    int64_t deadline = queued.accepted_ms + API_IO_DEADLINE_MS;
     int64_t now = monotonic_ms();
-    if (now < 0 || (server->tls && !open_tls(request, server->tls, now + API_IO_DEADLINE_MS))) {
+    if (now < 0 || now >= deadline ||
+        (server->tls && !open_tls(request, server->tls, deadline))) {
         close_request(request);
         return;
     }
-    if (!read_request(request, server->request_limit, now + API_IO_DEADLINE_MS)) {
+    if (!read_request(request, server->request_limit, deadline)) {
         send_response(request, "400 Bad Request", json_content_type, bad_request);
         close_request(request);
         return;
     }
 
     int action = process_endpoint(request->body);
-    if (action)
+    if (action) {
         send_process_status(request, action, server->version);
-    else if (queue_command(server, request))
+    } else if (server->is_read_only && server->is_read_only(request->body)) {
+        request->response = server->dispatch(request->body,
+                                             request->jwt_user[0] ? request->jwt_user : NULL,
+                                             &request->prometheus_response);
+        finish_request(request);
         return;
-    else
+    } else if (queue_command(server, request)) {
+        return;
+    } else {
         send_response(request, "503 Service Unavailable", json_content_type, busy_response);
+    }
     close_request(request);
 }
 
@@ -524,17 +554,13 @@ static void *io_worker(void *data)
             --server->response_count;
             --server->commands_in_flight;
             pthread_mutex_unlock(&server->lock);
-            if (request->response)
-                send_response(request, "200 OK", json_content_type, request->response);
-            else
-                send_response(request, "500 Internal Server Error", json_content_type, server_error);
-            close_request(request);
+            finish_request(request);
         } else {
-            int fd = server->sockets[server->socket_head];
+            struct QueuedSocket queued = server->sockets[server->socket_head];
             server->socket_head = (server->socket_head + 1) % API_CONNECTION_QUEUE;
             --server->socket_count;
             pthread_mutex_unlock(&server->lock);
-            handle_client(server, fd);
+            handle_client(server, queued);
         }
     }
     return NULL;
@@ -557,7 +583,8 @@ static void *command_worker(void *data)
         pthread_mutex_unlock(&server->lock);
 
         request->response = server->dispatch(request->body,
-                                             request->jwt_user[0] ? request->jwt_user : NULL);
+                                             request->jwt_user[0] ? request->jwt_user : NULL,
+                                             &request->prometheus_response);
         pthread_mutex_lock(&server->lock);
         if (server->stopping) {
             pthread_mutex_unlock(&server->lock);
@@ -573,13 +600,125 @@ static void *command_worker(void *data)
     return NULL;
 }
 
+/* Hands a connection to the I/O workers. Returns false when their queue is full. */
+static bool queue_socket(struct ApiServer *server, struct QueuedSocket queued)
+{
+    pthread_mutex_lock(&server->lock);
+    bool accepted = server->socket_count < API_CONNECTION_QUEUE;
+    if (accepted) {
+        size_t tail = (server->socket_head + server->socket_count) % API_CONNECTION_QUEUE;
+        server->sockets[tail] = queued;
+        ++server->socket_count;
+        pthread_cond_signal(&server->io_ready);
+    }
+    pthread_mutex_unlock(&server->lock);
+    return accepted;
+}
+
+/*
+ * New connections wait here until the client has sent its first bytes, so idle
+ * or stalled clients do not occupy an I/O worker. A connection that stays silent
+ * for API_IO_DEADLINE_MS is closed.
+ */
+static int accept_connections(struct ApiServer *server, int listener)
+{
+    struct QueuedSocket pending[API_CONNECTION_QUEUE];
+    size_t pending_count = 0;
+    int result = 0;
+
+    int flags = fcntl(listener, F_GETFL, 0);
+    if (flags < 0 || fcntl(listener, F_SETFL, flags | O_NONBLOCK) != 0) {
+        writeLog("Almond could not configure the API listener.", LOG_ERROR, 0);
+        return -1;
+    }
+
+    for (;;) {
+        struct pollfd watched[API_CONNECTION_QUEUE + 1];
+        watched[0] = (struct pollfd){ .fd = listener,
+                                      .events = pending_count < API_CONNECTION_QUEUE ? POLLIN : 0 };
+        int64_t now = monotonic_ms();
+        int64_t wait = 1000;
+        for (size_t i = 0; i < pending_count; ++i) {
+            watched[i + 1] = (struct pollfd){ .fd = pending[i].fd, .events = POLLIN };
+            int64_t left = pending[i].accepted_ms + API_IO_DEADLINE_MS - now;
+            if (left < wait)
+                wait = left;
+        }
+        if (now < 0 || wait < 0)
+            wait = 0;
+
+        int ready = poll(watched, (nfds_t)(pending_count + 1), (int)wait);
+        if (ready < 0) {
+            if (errno == EINTR)
+                continue;
+            writeLog("Almond API poll failed.", LOG_ERROR, 0);
+            result = -1;
+            break;
+        }
+
+        now = monotonic_ms();
+        for (size_t i = pending_count; i-- > 0;) {
+            bool expired = now < 0 || now >= pending[i].accepted_ms + API_IO_DEADLINE_MS;
+            if (watched[i + 1].revents == 0 && !expired)
+                continue;
+            struct QueuedSocket queued = pending[i];
+            pending[i] = pending[--pending_count];
+            if (watched[i + 1].revents == 0 || !queue_socket(server, queued))
+                close(queued.fd);
+        }
+
+        if (watched[0].revents & (POLLERR | POLLNVAL)) {
+            result = -1;
+            break;
+        }
+        if (!(watched[0].revents & (POLLIN | POLLHUP)))
+            continue;
+
+        for (size_t burst = 0; burst < API_CONNECTION_QUEUE && pending_count < API_CONNECTION_QUEUE; ++burst) {
+            struct sockaddr_in client;
+            socklen_t size = sizeof client;
+            int fd = accept4(listener, (struct sockaddr *)&client, &size,
+                             SOCK_CLOEXEC | SOCK_NONBLOCK);
+            if (fd < 0) {
+                if (errno == EINTR || errno == ECONNABORTED)
+                    continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                    break;
+                if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
+                    struct timespec retry = { .tv_nsec = 100000000 };
+                    nanosleep(&retry, NULL);
+                    break;
+                }
+                /* The listener was shut down while stopping Almond. */
+                if (errno != EINVAL && errno != EBADF) {
+                    writeLog("Almond could not accept an API connection.", LOG_ERROR, 0);
+                    result = -1;
+                }
+                goto done;
+            }
+            if (!config_host_allowed(client.sin_addr)) {
+                close(fd);
+                writeLog("Rejected Almond API connection outside the host allowlist.", LOG_WARNING, 0);
+                continue;
+            }
+            pending[pending_count++] = (struct QueuedSocket){ .fd = fd, .accepted_ms = monotonic_ms() };
+        }
+    }
+
+done:
+    for (size_t i = 0; i < pending_count; ++i)
+        close(pending[i].fd);
+    return result;
+}
+
 int almond_api_listen(int listener)
 {
     return listen(listener, API_CONNECTION_QUEUE);
 }
 
 int almond_api_serve(int listener, SSL_CTX *tls, size_t request_limit,
-                     const char *version, AlmondApiDispatch dispatch)
+                     const char *version, AlmondApiDispatch dispatch,
+                     AlmondApiReadOnly is_read_only)
 {
     struct ApiServer server = {
         .lock = PTHREAD_MUTEX_INITIALIZER,
@@ -588,7 +727,8 @@ int almond_api_serve(int listener, SSL_CTX *tls, size_t request_limit,
         .tls = tls,
         .request_limit = request_limit < API_MAX_REQUEST_BYTES ? request_limit : API_MAX_REQUEST_BYTES,
         .version = version,
-        .dispatch = dispatch
+        .dispatch = dispatch,
+        .is_read_only = is_read_only
     };
 
     pthread_t io[API_IO_WORKERS];
@@ -606,42 +746,7 @@ int almond_api_serve(int listener, SSL_CTX *tls, size_t request_limit,
         writeLog("Could not start all Almond API workers.", LOG_ERROR, 0);
         result = -1;
     } else {
-        for (;;) {
-            struct sockaddr_in client;
-            socklen_t size = sizeof client;
-            int fd = accept4(listener, (struct sockaddr *)&client, &size,
-                             SOCK_CLOEXEC | SOCK_NONBLOCK);
-            if (fd < 0) {
-                if (errno == EINTR || errno == ECONNABORTED)
-                    continue;
-                if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
-                    struct timespec retry = { .tv_nsec = 100000000 };
-                    nanosleep(&retry, NULL);
-                    continue;
-                }
-                if (errno != EINVAL && errno != EBADF) {
-                    writeLog("Almond could not accept an API connection.", LOG_ERROR, 0);
-                    result = -1;
-                }
-                break;
-            }
-            if (!config_host_allowed(client.sin_addr)) {
-                close(fd);
-                writeLog("Rejected Almond API connection outside the host allowlist.", LOG_WARNING, 0);
-                continue;
-            }
-            pthread_mutex_lock(&server.lock);
-            bool queued = server.socket_count < API_CONNECTION_QUEUE;
-            if (queued) {
-                size_t tail = (server.socket_head + server.socket_count) % API_CONNECTION_QUEUE;
-                server.sockets[tail] = fd;
-                ++server.socket_count;
-                pthread_cond_signal(&server.io_ready);
-            }
-            pthread_mutex_unlock(&server.lock);
-            if (!queued)
-                close(fd);
-        }
+        result = accept_connections(&server, listener);
     }
 
     pthread_mutex_lock(&server.lock);
@@ -655,7 +760,7 @@ int almond_api_serve(int listener, SSL_CTX *tls, size_t request_limit,
         pthread_join(command, NULL);
 
     for (size_t i = 0; i < server.socket_count; ++i)
-        close(server.sockets[(server.socket_head + i) % API_CONNECTION_QUEUE]);
+        close(server.sockets[(server.socket_head + i) % API_CONNECTION_QUEUE].fd);
     for (size_t i = 0; i < server.command_count; ++i)
         close_request(server.commands[(server.command_head + i) % API_COMMAND_QUEUE]);
     for (size_t i = 0; i < server.response_count; ++i)

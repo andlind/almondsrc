@@ -16,8 +16,6 @@ import os, os.path
 from venv import logger
 from api.howru import app
 import api.howru as howru
-#from howru import app
-#import howru
 
 # Global variables to track initialization state
 stop_background_thread = False

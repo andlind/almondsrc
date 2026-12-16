@@ -31,14 +31,29 @@
 /* Define to 1 if you have the `avro' library (-lavro). */
 /* #undef HAVE_LIBAVRO */
 
+/* Define to 1 if you have the `crypto' library (-lcrypto). */
+#define HAVE_LIBCRYPTO 1
+
+/* Define to 1 if you have the `curl' library (-lcurl). */
+#define HAVE_LIBCURL 1
+
+/* Define to 1 if you have the `json-c' library (-ljson-c). */
+#define HAVE_LIBJSON_C 1
+
 /* Define to 1 if you have the `rdkafka' library (-lrdkafka). */
-#define HAVE_LIBRDKAFKA 1
+/* #undef HAVE_LIBRDKAFKA */
 
 /* Define to 1 if you have the <librdkafka/rdkafka.h> header file. */
-#define HAVE_LIBRDKAFKA_RDKAFKA_H 1
+/* #undef HAVE_LIBRDKAFKA_RDKAFKA_H */
 
 /* Define to 1 if you have the <libserdes/serdes-avro.h> header file. */
 /* #undef HAVE_LIBSERDES_SERDES_AVRO_H */
+
+/* Define to 1 if you have the `ssl' library (-lssl). */
+#define HAVE_LIBSSL 1
+
+/* Define to 1 if you have the `z' library (-lz). */
+#define HAVE_LIBZ 1
 
 /* Define to 1 if your system has a GNU libc compatible `malloc' function, and
    to 0 otherwise. */
@@ -146,7 +161,7 @@
 #define PACKAGE_NAME "almond"
 
 /* Define to the full name and version of this package. */
-#define PACKAGE_STRING "almond 26.4.1"
+#define PACKAGE_STRING "almond 26.4.2"
 
 /* Define to the one symbol short name of this package. */
 #define PACKAGE_TARNAME "almond"
@@ -155,7 +170,7 @@
 #define PACKAGE_URL ""
 
 /* Define to the version of this package. */
-#define PACKAGE_VERSION "26.4.1"
+#define PACKAGE_VERSION "26.4.2"
 
 /* Define to 1 if you have the ANSI C header files. */
 #define STDC_HEADERS 1
@@ -164,10 +179,10 @@
 /* #undef USE_AVRO */
 
 /* Disable KAFKA support */
-/* #undef USE_MINIMAL */
+#define USE_MINIMAL 1
 
 /* Version number of package */
-#define VERSION "26.4.1"
+#define VERSION "26.4.2"
 
 /* Define for Solaris 2.5.1 so the uint32_t typedef from <sys/synch.h>,
    <pthread.h>, or <semaphore.h> is not used. If the typedef were allowed, the

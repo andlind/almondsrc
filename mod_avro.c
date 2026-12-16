@@ -20,7 +20,7 @@
 #ifndef RD_KAFKA_RESP_ERR__UNKNOWN
 #define RD_KAFKA_RESP_ERR__UNKNOWN RD_KAFKA_RESP_ERR_UNKNOWN
 #endif
-#define MAX_STRING_SIZE 50
+#define MAX_STRING_SIZE 1024
 #define INFO_STR_SIZE 810 
 #define DEFAULT_AVRO_DECLARATION_FILE "/opt/almond/plugin_status.avsc"
 
@@ -49,7 +49,7 @@ bool enable_idempotence = false;
 bool kafka_dr_cb = true;
 bool kafka_log_connection_close = false;
 int metadata_request_timeout = 60000;
-int acks = -2;
+int acks = -1;
 int retries = 5;
 int max_in_flight_requests = 5;
 int linger_ms = 10;
@@ -67,6 +67,7 @@ int kafka_socket_blocking = 1000;
 int timeout_ms = 30000;
 rd_kafka_t *global_producer = NULL;
 char info[INFO_STR_SIZE];
+extern bool kafkaSSLVerify;
 int config_k_memalloc_fails = 0;
 int requirements_met = 0;
 
@@ -186,9 +187,12 @@ char *load_file(const char *filename, size_t *len_out) {
     return buf;
 }
 
+static const char *nz(const char *text) {
+    return text ? text : "";
+}
+
 static int serialize_and_send(char *dummy_topic, const GKafkaMessage *msg) {
     char errstr[512];
-    //char info[812];
     void *buffer = NULL;
     size_t length = 0;
     avro_value_t v, data, record;
@@ -214,11 +218,6 @@ static int serialize_and_send(char *dummy_topic, const GKafkaMessage *msg) {
     const char *filepath = (avro_declaration_file != NULL) 
                        ? avro_declaration_file 
                        : DEFAULT_AVRO_DECLARATION_FILE;
-    //char *schema_buf = load_file("plugin_status.avsc", &schema_len); // Adjust path if needed
-    /*if (avro_declaration_file != NULL)
-    	schema_buf = load_file(avro_declaration_file, &schema_len);
-    else
-        schema_buf = load_file(DEFAULT_AVRO_DECLARATION_FILE, &schema_len);*/
     char *schema_buf = load_file(filepath, &schema_len);
     if (!schema_buf) {
         snprintf(info, INFO_STR_SIZE, "[mod_avro] Failed to load Avro schema file: %s", filepath);
@@ -235,8 +234,6 @@ static int serialize_and_send(char *dummy_topic, const GKafkaMessage *msg) {
     if (!schema) {
 	snprintf(info, INFO_STR_SIZE, "[mod_kafka] Failed to register schema '%s': %s", schemaName, errstr);
 	writeLog(triminfo(info), 2, 0);
-        /*fprintf(stderr, "Failed to register schema: %s\n", errstr);
-        free(schema_buf);*/
         serdes_destroy(serdes);
         return -1;
     }
@@ -257,44 +254,21 @@ static int serialize_and_send(char *dummy_topic, const GKafkaMessage *msg) {
 
     // --- SET FIXED FIELDS ---
     // Top-level fields
-    avro_value_get_by_name(&record, "name", &v, NULL); avro_value_set_string(&v, msg->name);
-    avro_value_get_by_name(&record, "id", &v, NULL);   avro_value_set_string(&v, msg->id);
-    avro_value_get_by_name(&record, "tag", &v, NULL);  avro_value_set_string(&v, msg->tag);
+    avro_value_get_by_name(&record, "name", &v, NULL); avro_value_set_string(&v, nz(msg->name));
+    avro_value_get_by_name(&record, "id", &v, NULL);   avro_value_set_string(&v, nz(msg->id));
+    avro_value_get_by_name(&record, "tag", &v, NULL);  avro_value_set_string(&v, nz(msg->tag));
 
     // Nested "data" record fields
     avro_value_get_by_name(&record, "data", &data, NULL);
-    avro_value_get_by_name(&data, "lastChange", &v, NULL);          avro_value_set_string(&v, msg->lastChange);
-    avro_value_get_by_name(&data, "lastRun", &v, NULL);             avro_value_set_string(&v, msg->lastRun);
-    avro_value_get_by_name(&data, "name", &v, NULL);                avro_value_set_string(&v, msg->dataName);
-    avro_value_get_by_name(&data, "nextRun", &v, NULL);             avro_value_set_string(&v, msg->nextRun);
-    avro_value_get_by_name(&data, "pluginName", &v, NULL);          avro_value_set_string(&v, msg->pluginName);
-    avro_value_get_by_name(&data, "pluginOutput", &v, NULL);        avro_value_set_string(&v, msg->pluginOutput);
-    avro_value_get_by_name(&data, "pluginStatus", &v, NULL);        avro_value_set_string(&v, msg->pluginStatus);
-    avro_value_get_by_name(&data, "pluginStatusChanged", &v, NULL); avro_value_set_string(&v, msg->pluginStatusChanged);
+    avro_value_get_by_name(&data, "lastChange", &v, NULL);          avro_value_set_string(&v, nz(msg->lastChange));
+    avro_value_get_by_name(&data, "lastRun", &v, NULL);             avro_value_set_string(&v, nz(msg->lastRun));
+    avro_value_get_by_name(&data, "name", &v, NULL);                avro_value_set_string(&v, nz(msg->dataName));
+    avro_value_get_by_name(&data, "nextRun", &v, NULL);             avro_value_set_string(&v, nz(msg->nextRun));
+    avro_value_get_by_name(&data, "pluginName", &v, NULL);          avro_value_set_string(&v, nz(msg->pluginName));
+    avro_value_get_by_name(&data, "pluginOutput", &v, NULL);        avro_value_set_string(&v, nz(msg->pluginOutput));
+    avro_value_get_by_name(&data, "pluginStatus", &v, NULL);        avro_value_set_string(&v, nz(msg->pluginStatus));
+    avro_value_get_by_name(&data, "pluginStatusChanged", &v, NULL); avro_value_set_string(&v, nz(msg->pluginStatusChanged));
     avro_value_get_by_name(&data, "pluginStatusCode", &v, NULL);    avro_value_set_int(&v, msg->pluginStatusCode);
-
-    // --- SET DYNAMIC LABELS ---
-    /*if (msg->labels && avro_value_get_by_name(&data, "labels", &labels_map, NULL) == 0) {
-        json_object_object_foreach(msg->labels, key, val) {
-            avro_value_t element;
-            const char *val_str = json_object_get_string(val);
-            if (avro_value_add(&labels_map, key, &element, NULL, NULL) == 0) {
-                avro_value_set_string(&element, val_str);
-            }
-        }
-    }*/
-
-    // --- SET DYNAMIC METRICS ---
-    //avro_value_t metrics_map;
-    /*if (msg->metrics && avro_value_get_by_name(&data, "metrics", &metrics_map, NULL) == 0) {
-        json_object_object_foreach(msg->metrics, key, val) {
-            avro_value_t element;
-            const char *val_str = json_object_get_string(val);
-            if (avro_value_add(&metrics_map, key, &element, NULL, NULL) == 0) {
-                avro_value_set_string(&element, val_str);
-            }
-        }
-    }*/
 
     // --- SET DYNAMIC LABELS (Now at TOP LEVEL) ---
     if (msg->labels != NULL && json_object_get_type(msg->labels) == json_type_object) {
@@ -310,21 +284,6 @@ static int serialize_and_send(char *dummy_topic, const GKafkaMessage *msg) {
             }
         }
     }
-
-    // --- SET DYNAMIC METRICS (Now at TOP LEVEL) ---
-    /*if (msg->metrics != NULL && json_object_get_type(msg->metrics) == json_type_object) {
-        avro_value_t metrics_map;
-        // We now look in 'record' (top level) instead of 'data'
-        if (avro_value_get_by_name(&record, "metrics", &metrics_map, NULL) == 0) {
-            json_object_object_foreach(msg->metrics, key, val) {
-                avro_value_t element;
-                const char *val_str = json_object_get_string(val);
-                if (val_str && avro_value_add(&metrics_map, key, &element, NULL, NULL) == 0) {
-                    avro_value_set_string(&element, val_str);
-                }
-            }
-        }
-    }*/
 
    // --- SET DYNAMIC METRICS (Map of Maps) ---
    if (msg->metrics != NULL && json_object_get_type(msg->metrics) == json_type_object) {
@@ -430,7 +389,6 @@ static int serialize_and_send(char *dummy_topic, const GKafkaMessage *msg) {
             }
         }
         else {
-                //rd_kafka_poll(global_producer, 0);
                 int events = rd_kafka_poll(global_producer, 100);
                 snprintf(debug_msg, sizeof(debug_msg), "[DEBUG] Poll triggered, processed %d events", events);
                 writeLog(debug_msg, 0, 0);
@@ -1008,11 +966,9 @@ static bool parse_conf_line(char *line, char *name_out, size_t name_len, char *v
     *eq = '\0';
     char *name = p;
     char *value = eq + 1;
-    strncpy(name_out, name, name_len);
-    name_out[name_len - 1] = '\0';
+    snprintf(name_out, name_len, "%s", name);
     triminfo(name_out);
-    strncpy(val_out, value, val_len);
-    val_out[val_len - 1] = '\0';
+    snprintf(val_out, val_len, "%s", value);
     triminfo(val_out);
     return true;
 }
@@ -1028,10 +984,10 @@ static int getKafkaConfiguration() {
 
         if (fp == NULL)
         {
-                perror("Error while opening the Kafka configuration file.\n");
                 writeLog("Error opening Kafka configuration file.", 2, 1);
-                exit(EXIT_FAILURE);
+                return 2;
         }
+        requirements_met = 0;
 
         while ((read = getline(&line, &len, fp)) != -1) {
                 if (!parse_conf_line(line, confName, sizeof(confName), confValue, sizeof(confValue))) continue;
@@ -1138,6 +1094,8 @@ static int set_kafka_conf(rd_kafka_conf_t *conf, const char *key, const char *va
         return 0;
 }
 
+static void shutdown_kafka_producer(void);
+
 int init_kafka_producer() {
         char acks_str[8];
         char value_str[32];
@@ -1150,22 +1108,22 @@ int init_kafka_producer() {
                 snprintf(acks_str, sizeof(acks_str), "%d", acks);
         }
 
+        if (brokers == NULL || topic == NULL) return 1;
+        shutdown_kafka_producer();
+        use_transactions = false;
+
         rd_kafka_conf_t *conf = rd_kafka_conf_new();
         if (!conf) return 1;
 
-        if (rd_kafka_conf_set(conf, "bootstrap.servers", brokers, errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK) {
-                writeLog(errstr, 1, 0);
-                goto fail_conf;
-        }
         if (set_kafka_conf(conf, "bootstrap.servers", brokers)) goto fail_conf;
-        if (set_kafka_conf(conf, "client.id", kafka_client_id)) goto fail_conf;
+        if (kafka_client_id != NULL && set_kafka_conf(conf, "client.id", kafka_client_id)) goto fail_conf;
         snprintf(value_str, sizeof(value_str), "%d", metadata_request_timeout);
         if (set_kafka_conf(conf, "metadata.max.age.ms", value_str)) goto fail_conf;
         snprintf(value_str, sizeof(value_str), "%d", linger_ms);
         if (set_kafka_conf(conf, "linger.ms", value_str)) goto fail_conf;
         snprintf(value_str, sizeof(value_str), "%d", queue_buffering_max_messages);
         if (set_kafka_conf(conf, "queue.buffering.max.messages", value_str)) goto fail_conf;
-        if (set_kafka_conf(conf, "compression.codec", kafka_compression)) goto fail_conf;
+        if (kafka_compression != NULL && set_kafka_conf(conf, "compression.codec", kafka_compression)) goto fail_conf;
         snprintf(value_str, sizeof(value_str), "%d", message_max);
         if (set_kafka_conf(conf, "message.max.bytes", value_str)) goto fail_conf;
         snprintf(value_str, sizeof(value_str), "%d", message_copy_max);
@@ -1180,7 +1138,7 @@ int init_kafka_producer() {
         if (set_kafka_conf(conf, "statistics.interval.ms", value_str)) goto fail_conf;
         const char *log_close_str = kafka_log_connection_close ? "true" : "false";
         if (set_kafka_conf(conf, "log.connection.close", log_close_str)) goto fail_conf;
-        if (set_kafka_conf(conf, "partitioner", kafka_partitioner)) goto fail_conf;
+        if (kafka_partitioner != NULL && set_kafka_conf(conf, "partitioner", kafka_partitioner)) goto fail_conf;
         if (enable_idempotence) { // and transactions!?
                 const char *enable_idempotence_str = enable_idempotence ? "true" : "false";
                 if (set_kafka_conf(conf, "enable.idempotence", enable_idempotence_str)) goto fail_conf;
@@ -1222,16 +1180,16 @@ int init_kafka_producer() {
         if (kafka_security_protocol != NULL) {
                 if (set_kafka_conf(conf, "security.protocol", kafka_security_protocol)) goto fail_conf;
                 if (kafka_sasl_mechanisms != NULL) {
-                        if ((strcmp(kafka_security_protocol, "SASL_PLAINTEXT") == 0) || (strcmp(kafka_security_protocol,  "SASL_SSL") == 0)) {
-                                writeLog("[mod_kafka] kafka.sasl.mechanisms requiere SASL_SSL or SASL_PLAINTEXT which is not set.", 1, 1);
+                        if ((strcmp(kafka_security_protocol, "SASL_PLAINTEXT") != 0) && (strcmp(kafka_security_protocol, "SASL_SSL") != 0)) {
+                                writeLog("[mod_kafka] kafka.sasl.mechanisms requires kafka.security.protocol SASL_SSL or SASL_PLAINTEXT.", 1, 1);
                                 snprintf(info, INFO_STR_SIZE, "[mod_kafka] You need to change kafka.security.protocol currently set as '%s'.", kafka_security_protocol);
                                 writeLog(triminfo(info), 1, 0);
                                 writeLog("[mod_kafka] Almond will not initiate kafka.sasl.mechanisms.", 0, 0);
                         }
                         else {
                                 if (set_kafka_conf(conf, "sasl.mechanisms", kafka_sasl_mechanisms)) goto fail_conf;
-                                if (set_kafka_conf(conf, "sasl.username", kafka_sasl_username)) goto fail_conf;
-                                if (set_kafka_conf(conf, "sasl.password", kafka_sasl_password)) goto fail_conf;
+                                if (kafka_sasl_username != NULL && set_kafka_conf(conf, "sasl.username", kafka_sasl_username)) goto fail_conf;
+                                if (kafka_sasl_password != NULL && set_kafka_conf(conf, "sasl.password", kafka_sasl_password)) goto fail_conf;
                         }
                 }
                 if (kafkaCALocation != NULL) {
@@ -1246,11 +1204,8 @@ int init_kafka_producer() {
         }
 	snprintf(value_str, sizeof(value_str), "%d", kafka_socket_timeout);
         if (set_kafka_conf(conf, "socket.timeout.ms", value_str)) goto fail_conf;
-        /* Remove deprecated, use request.timeout.ms, delivery.timeout.ms and retries instead
-        snprintf(value_str, sizeof(value_str), "%d", kafka_socket_blocking);
-        if (set_kafka_conf(conf, "socket.blocking.max.ms", value_str)) goto fail_conf; */
 
-        rd_kafka_conf_set_dr_msg_cb(conf, dr_msg_cb);
+        if (kafka_dr_cb) rd_kafka_conf_set_dr_msg_cb(conf, dr_msg_cb);
 
         global_producer = rd_kafka_new(RD_KAFKA_PRODUCER, conf, errstr, sizeof(errstr));
         conf = NULL;
@@ -1278,81 +1233,87 @@ fail_conf:
         return 1;
 }
 
-int send_message_to_gkafka(const char *payload) {
-    size_t plen = strlen(payload);
-    rd_kafka_resp_err_t err = RD_KAFKA_RESP_ERR_NO_ERROR;
-    int aborted = 0;
-    rd_kafka_error_t *kerr;
-
-    if (use_transactions) {
-        kerr = rd_kafka_begin_transaction(global_producer);
-        if (kerr) {
-            writeLog(rd_kafka_error_string(kerr), 1, 0);
-            rd_kafka_error_destroy(kerr);
-            return -1;
-        }
-    }
-
-    int attempts = 0;
-    const int max_attempts = 5;
-
-    do {
+static rd_kafka_resp_err_t produce_message(rd_kafka_t *producer, const char *topic_name,
+					   const char *payload, size_t plen) {
 	if (kafka_key_type != NULL && kafka_index_key != NULL) {
-        	size_t index_len = strlen(kafka_index_key);
-                err = rd_kafka_producev(
-			global_producer,
-                         RD_KAFKA_V_TOPIC(topic),
-                         RD_KAFKA_V_PARTITION(RD_KAFKA_PARTITION_UA),
-                         RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
-                         RD_KAFKA_V_VALUE((void *)payload, plen),
-                         RD_KAFKA_V_KEY((void *)kafka_index_key, index_len),
-                         RD_KAFKA_V_OPAQUE(NULL),
-                         RD_KAFKA_V_END);
-        }
-        else {
-        	err = rd_kafka_producev(
-			global_producer,
-                	RD_KAFKA_V_TOPIC(topic),
-                	RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
-                	RD_KAFKA_V_VALUE((void *)payload, plen),
-                	RD_KAFKA_V_OPAQUE(NULL),
-               	 	RD_KAFKA_V_END);
+		return rd_kafka_producev(
+			producer,
+			RD_KAFKA_V_TOPIC(topic_name),
+			RD_KAFKA_V_PARTITION(RD_KAFKA_PARTITION_UA),
+			RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
+			RD_KAFKA_V_VALUE((void *)payload, plen),
+			RD_KAFKA_V_KEY((void *)kafka_index_key, strlen(kafka_index_key)),
+			RD_KAFKA_V_OPAQUE(NULL),
+			RD_KAFKA_V_END);
+	}
+	return rd_kafka_producev(
+		producer,
+		RD_KAFKA_V_TOPIC(topic_name),
+		RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
+		RD_KAFKA_V_VALUE((void *)payload, plen),
+		RD_KAFKA_V_OPAQUE(NULL),
+		RD_KAFKA_V_END);
+}
+
+/* Enqueue one message. A full local queue is retried a few times; any other result ends the loop. */
+static rd_kafka_resp_err_t produce_with_retry(rd_kafka_t *producer, const char *topic_name,
+					      const char *payload) {
+	const int max_attempts = 5;
+	size_t plen = strlen(payload);
+	char msg[INFO_STR_SIZE];
+	rd_kafka_resp_err_t err = RD_KAFKA_RESP_ERR_NO_ERROR;
+	for (int attempts = 0; attempts < max_attempts; attempts++) {
+		err = produce_message(producer, topic_name, payload, plen);
+		if (err == RD_KAFKA_RESP_ERR__QUEUE_FULL) {
+			rd_kafka_poll(producer, 1000);
+			continue;
+		}
+		if (err) {
+			snprintf(msg, sizeof msg, "%% Failed to produce to topic %s: %s", topic_name, rd_kafka_err2str(err));
+			writeLog(triminfo(msg), 1, 0);
+		}
+		else {
+			snprintf(msg, sizeof msg, "%% Enqueued message (%zu bytes) for topic %s", plen, topic_name);
+			writeLog(triminfo(msg), 0, 0);
+		}
+		return err;
+	}
+	writeLog("Kafka producer queue is full. Message was not enqueued.", 1, 0);
+	return err;
+}
+
+int send_message_to_gkafka(const char *payload) {
+	if (global_producer == NULL || topic == NULL) return -1;
+	rd_kafka_error_t *kerr;
+	rd_kafka_resp_err_t err;
+
+	if (use_transactions) {
+		kerr = rd_kafka_begin_transaction(global_producer);
+		if (kerr) {
+			writeLog(rd_kafka_error_string(kerr), 1, 0);
+			rd_kafka_error_destroy(kerr);
+			return -1;
+		}
 	}
 
-        if (err == RD_KAFKA_RESP_ERR__QUEUE_FULL) {
-            if (use_transactions) {
-                rd_kafka_abort_transaction(global_producer, timeout_ms);
-                aborted = 1;
-            }
-            rd_kafka_poll(global_producer, 1000);
-            attempts++;
-        }
-        else if (err) {
-            writeLog(rd_kafka_err2str(err), 1, 0);
-            break;
-        }
-        else {
-            writeLog("Message enqueued", 0, 0);
-            break;
-        }
+	err = produce_with_retry(global_producer, topic, payload);
 
-    } while (attempts < max_attempts);
-
-    if (use_transactions) {
-        if (!aborted) {
-            kerr = rd_kafka_commit_transaction(global_producer, timeout_ms);
-            if (kerr) {
-                writeLog(rd_kafka_error_string(kerr), 1, 0);
-                rd_kafka_error_destroy(kerr);
-                return -1;
-            }
-        }
-    } else {
-        rd_kafka_poll(global_producer, 0);
-        rd_kafka_flush(global_producer, timeout_ms);
-    }
-
-    return err;
+	if (use_transactions) {
+		if (err) {
+			kerr = rd_kafka_abort_transaction(global_producer, timeout_ms);
+		}
+		else {
+			kerr = rd_kafka_commit_transaction(global_producer, timeout_ms);
+		}
+		if (kerr) {
+			writeLog(rd_kafka_error_string(kerr), 1, 0);
+			rd_kafka_error_destroy(kerr);
+			return -1;
+		}
+	} else {
+		rd_kafka_poll(global_producer, 0);
+	}
+	return err ? -1 : 0;
 }
 
 int send_avro_message_to_gkafka(char *brokers, char *topic, const GKafkaMessage *msg) {
@@ -1365,186 +1326,72 @@ int send_ssl_avro_message_to_gkafka(char *brokers, char *ca, char *cert, char *k
     return serialize_and_send(topic, msg);
 }
 
+/* Creates a short-lived producer, sends one message and waits for delivery. */
+static int send_with_temporary_producer(rd_kafka_conf_t *conf, const char *brokers_list,
+					const char *topic_name, const char *payload) {
+	char errstr[512];
+	char msg[INFO_STR_SIZE];
+	rd_kafka_t *producer;
+
+	if (kafka_dr_cb) rd_kafka_conf_set_dr_msg_cb(conf, dr_msg_cb);
+	producer = rd_kafka_new(RD_KAFKA_PRODUCER, conf, errstr, sizeof(errstr));
+	if (!producer) {
+		rd_kafka_conf_destroy(conf);
+		snprintf(msg, sizeof msg, "Failed to create producer: %s", errstr);
+		writeLog(triminfo(msg), 2, 0);
+		return 1;
+	}
+	if (rd_kafka_brokers_add(producer, brokers_list) == 0) {
+		snprintf(msg, sizeof msg, "Failed to add brokers: %s", rd_kafka_err2str(rd_kafka_last_error()));
+		writeLog(triminfo(msg), 2, 0);
+		rd_kafka_destroy(producer);
+		return 1;
+	}
+
+	rd_kafka_resp_err_t err = produce_with_retry(producer, topic_name, payload);
+	writeLog("Flushing final Kafka messages...", 0, 0);
+	rd_kafka_flush(producer, 10 * 1000 /* wait for max 10 seconds */);
+	if (rd_kafka_outq_len(producer) > 0) {
+		snprintf(msg, sizeof msg, "%% %d message(s) were not delivered", rd_kafka_outq_len(producer));
+		writeLog(triminfo(msg), 1, 0);
+	}
+	rd_kafka_destroy(producer);
+	return err ? 1 : 0;
+}
+
 int send_message_to_kafka(char *brokers, char *topic, char *payload) {
-        char errstr[512];
-        char info[812];
-        rd_kafka_t *producer;        /* Producer instance handle */
-        rd_kafka_conf_t *conf; /* Temporary configuration object */
-
-        conf = rd_kafka_conf_new();
-        if (rd_kafka_conf_set(conf, "bootstrap.servers", brokers, errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK) {
-                fprintf(stderr,"%s\n", errstr);
-                writeLog(errstr, 1, 0);
-        }
-
-        rd_kafka_conf_set_dr_msg_cb(conf, dr_msg_cb);
-        producer = rd_kafka_new(RD_KAFKA_PRODUCER, conf, errstr, sizeof(errstr));
-        if (!producer) {
-                fprintf(stderr, "Failed to create producer: %s\n", errstr);
-                snprintf(info, 810, "Failed to create producer: %s", errstr);
-                writeLog(triminfo(info), 2, 0);
-                return 1;
-        }
-
-        if (rd_kafka_brokers_add(producer, brokers) == 0) {
-                fprintf(stderr, "Failed to add brokers: %s\n", rd_kafka_err2str(rd_kafka_last_error()));
-                snprintf(info, 810, "Failed to add brokers: %s", rd_kafka_err2str(rd_kafka_last_error()));
-                writeLog(triminfo(info), 2, 0);
-                rd_kafka_destroy(producer);
-                return 1;
-        }
-
-        size_t plen = strlen(payload);
-        (void)plen;
-        int attempts = 0; const int max_attempts = 5;
-        rd_kafka_resp_err_t err = RD_KAFKA_RESP_ERR__UNKNOWN;
-        do {
-		if (kafka_key_type != NULL && kafka_index_key != NULL) {
-                 	size_t index_len = strlen(kafka_index_key);
-               		err = rd_kafka_producev(producer,
-                         	RD_KAFKA_V_TOPIC(topic),
-                         	RD_KAFKA_V_PARTITION(RD_KAFKA_PARTITION_UA),
-                         	RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
-                         	RD_KAFKA_V_VALUE((void *)payload, plen),
-                         	RD_KAFKA_V_KEY((void *)kafka_index_key, index_len),
-                         	RD_KAFKA_V_OPAQUE(NULL),
-                         	RD_KAFKA_V_END);
-         	}
-         	else {
-                	err = rd_kafka_producev(producer,
-                         	RD_KAFKA_V_TOPIC(topic),
-                         	RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
-                         	RD_KAFKA_V_VALUE((void *)payload, plen),
-                         	RD_KAFKA_V_OPAQUE(NULL),
-                         	RD_KAFKA_V_END);
-         	}
-                if (err) {
-                        snprintf(info, 810, "%% Failed to produce topic %s: %s", topic, rd_kafka_err2str(err));
-                        writeLog(triminfo(info), 1, 0);
-                        if (err == RD_KAFKA_RESP_ERR__QUEUE_FULL) {
-                                rd_kafka_poll(producer, 1000);
-                                attempts++;
-                                if (attempts < max_attempts) continue;
-                                else break;
-                        }
-                }
-                else {
-                        snprintf(info, 810, "%% Enqueued message (%zu bytes) "
-                                       "for topic %s",
-                                       plen, topic);
-                        writeLog(triminfo(info), 0, 0);
-                }
-                rd_kafka_poll(producer, 0);
-        } while (attempts < max_attempts);
-        writeLog("Flushing final Kafka messages...", 0, 0);
-        rd_kafka_flush(producer, 10 * 1000 /* wait for max 10 seconds */);
-        if (rd_kafka_outq_len(producer) > 0) {
-                snprintf(info, 810, "%% %d message(s) were not delivered", rd_kafka_outq_len(producer));
-                writeLog(triminfo(info), 1, 0);
-        }
-        /* Destroy the producer instance */
-        rd_kafka_destroy(producer);
-        return 0;
+	char errstr[512];
+	rd_kafka_conf_t *conf = rd_kafka_conf_new();
+	if (!conf) return 1;
+	if (rd_kafka_conf_set(conf, "bootstrap.servers", brokers, errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK) {
+		writeLog(errstr, 1, 0);
+	}
+	return send_with_temporary_producer(conf, brokers, topic, payload);
 }
 
-int send_ssl_message_to_kafka(char *brokers, char *cacertificate, char *certificate, char *key, char *topic,char *payload) {
-        char errstr[512];
-        char info[812];
-        rd_kafka_t *producer;        /* Producer instance handle */
-        rd_kafka_conf_t *conf; /* Temporary configuration object */
-
-        conf = rd_kafka_conf_new();
-        if (rd_kafka_conf_set(conf, "bootstrap.servers", brokers, errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK) {
-                fprintf(stderr,"%s\n", errstr);
-                writeLog(errstr, 1, 0);
-        }
-        rd_kafka_conf_set(conf, "enable.ssl.certificate.verification", "false", errstr, sizeof(errstr));
-        rd_kafka_conf_set(conf, "security.protocol", "SSL", errstr, sizeof(errstr));
-        if (rd_kafka_conf_set(conf, "ssl.ca.location", cacertificate, errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK) {
-                fprintf(stderr,"%s\n", errstr);
-                writeLog(errstr, 1, 0);
-        }
-        if (rd_kafka_conf_set(conf, "ssl.certificate.location", certificate, errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK) {
-                fprintf(stderr,"%s\n", errstr);
-                writeLog(errstr, 1, 0);
-        }
-        if (rd_kafka_conf_set(conf, "ssl.key.location", key, errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK) {
-                fprintf(stderr,"%s\n", errstr);
-                writeLog(errstr, 1, 0);
-        }
-
-        rd_kafka_conf_set_dr_msg_cb(conf, dr_msg_cb);
-        producer = rd_kafka_new(RD_KAFKA_PRODUCER, conf, errstr, sizeof(errstr));
-        if (!producer) {
-                fprintf(stderr, "Failed to create producer: %s\n", errstr);
-                snprintf(info, 810, "Failed to create producer: %s", errstr);
-                writeLog(triminfo(info), 2, 0);
-                return 1;
-        }
-
-        if (rd_kafka_brokers_add(producer, brokers) == 0) {
-                fprintf(stderr, "Failed to add brokers: %s\n", rd_kafka_err2str(rd_kafka_last_error()));
-                snprintf(info, 810, "Failed to add brokers: %s", rd_kafka_err2str(rd_kafka_last_error()));
-                writeLog(triminfo(info), 2, 0);
-                rd_kafka_destroy(producer);
-                return 1;
-        }
-        size_t plen = strlen(payload);
-        (void)plen;
-        int attempts = 0; const int max_attempts = 5;
-        rd_kafka_resp_err_t err = RD_KAFKA_RESP_ERR__UNKNOWN;
-        do {
-		if (kafka_key_type != NULL && kafka_index_key != NULL) {
-			size_t index_len = strlen(kafka_index_key);
-                	err = rd_kafka_producev(producer,
-                         	RD_KAFKA_V_TOPIC(topic),
-                         	RD_KAFKA_V_PARTITION(RD_KAFKA_PARTITION_UA),
-                         	RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
-                         	RD_KAFKA_V_VALUE((void *)payload, plen),
-                         	RD_KAFKA_V_KEY((void *)kafka_index_key, index_len),
-                         	RD_KAFKA_V_OPAQUE(NULL),
-                         	RD_KAFKA_V_END);
-         	}
-         	else {
-                 	err = rd_kafka_producev(producer,
-                         	RD_KAFKA_V_TOPIC(topic),
-                         	RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
-                         	RD_KAFKA_V_VALUE((void *)payload, plen),
-                         	RD_KAFKA_V_OPAQUE(NULL),
-                         	RD_KAFKA_V_END);
-         	}
-
-                if (err) {
-                        snprintf(info, 810, "%% Failed to produce topic %s: %s", topic, rd_kafka_err2str(err));
-                        writeLog(triminfo(info), 1, 0);
-                        if (err == RD_KAFKA_RESP_ERR__QUEUE_FULL) {
-                                rd_kafka_poll(producer, 1000);
-                                attempts++;
-                                if (attempts < max_attempts) continue;
-                                else break;
-                        }
-                }
-                else {
-                        snprintf(info, 810, "%% Enqueued message (%zu bytes) "
-                                       "for topic %s",
-                                       plen, topic);
-                        writeLog(triminfo(info), 0, 0);
-                }
-        } while (attempts < max_attempts);
-                rd_kafka_poll(producer, 0);
-        writeLog("Flushing final Kafka messages...", 0, 0);
-        rd_kafka_flush(producer, 10 * 1000 /* wait for max 10 seconds */);
-        if (rd_kafka_outq_len(producer) > 0) {
-                snprintf(info, 810, "%% %d message(s) were not delivered", rd_kafka_outq_len(producer));
-                writeLog(triminfo(info), 1, 0);
-        }
-        /* Destroy the producer instance */
-        rd_kafka_destroy(producer);
-        return 0;
+int send_ssl_message_to_kafka(char *brokers, char *cacertificate, char *certificate, char *key, char *topic, char *payload) {
+	char errstr[512];
+	rd_kafka_conf_t *conf = rd_kafka_conf_new();
+	if (!conf) return 1;
+	if (rd_kafka_conf_set(conf, "bootstrap.servers", brokers, errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK) {
+		writeLog(errstr, 1, 0);
+	}
+	if (!kafkaSSLVerify) {
+		rd_kafka_conf_set(conf, "enable.ssl.certificate.verification", "false", errstr, sizeof(errstr));
+	}
+	rd_kafka_conf_set(conf, "security.protocol", "SSL", errstr, sizeof(errstr));
+	if (rd_kafka_conf_set(conf, "ssl.ca.location", cacertificate, errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK) {
+		writeLog(errstr, 1, 0);
+	}
+	if (rd_kafka_conf_set(conf, "ssl.certificate.location", certificate, errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK) {
+		writeLog(errstr, 1, 0);
+	}
+	if (rd_kafka_conf_set(conf, "ssl.key.location", key, errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK) {
+		writeLog(errstr, 1, 0);
+	}
+	return send_with_temporary_producer(conf, brokers, topic, payload);
 }
 
-/* Shared legacy sender, used by the non-global producer entry points.
-   Do not pass borrowed data pointers to cleanup functions. */
 static int send_legacy_avro(char *bootstrap, const char *schema_registration_name,
                             const char *ca, const char *cert,
                             const char *keyfile, char *destination,
@@ -1589,18 +1436,18 @@ static int send_legacy_avro(char *bootstrap, const char *schema_registration_nam
     if (!iface || avro_generic_value_new(iface, &record) != 0) goto cleanup;
     record_ready = 1;
 
-    avro_value_get_by_name(&record, "name", &v, NULL); avro_value_set_string(&v, name);
-    avro_value_get_by_name(&record, "id", &v, NULL); avro_value_set_string(&v, id);
-    avro_value_get_by_name(&record, "tag", &v, NULL); avro_value_set_string(&v, tag);
+    avro_value_get_by_name(&record, "name", &v, NULL); avro_value_set_string(&v, nz(name));
+    avro_value_get_by_name(&record, "id", &v, NULL); avro_value_set_string(&v, nz(id));
+    avro_value_get_by_name(&record, "tag", &v, NULL); avro_value_set_string(&v, nz(tag));
     avro_value_get_by_name(&record, "data", &data, NULL);
-    avro_value_get_by_name(&data, "lastChange", &v, NULL); avro_value_set_string(&v, lastChange);
-    avro_value_get_by_name(&data, "lastRun", &v, NULL); avro_value_set_string(&v, lastRun);
-    avro_value_get_by_name(&data, "name", &v, NULL); avro_value_set_string(&v, dataName);
-    avro_value_get_by_name(&data, "nextRun", &v, NULL); avro_value_set_string(&v, nextRun);
-    avro_value_get_by_name(&data, "pluginName", &v, NULL); avro_value_set_string(&v, pluginName);
-    avro_value_get_by_name(&data, "pluginOutput", &v, NULL); avro_value_set_string(&v, pluginOutput);
-    avro_value_get_by_name(&data, "pluginStatus", &v, NULL); avro_value_set_string(&v, pluginStatus);
-    avro_value_get_by_name(&data, "pluginStatusChanged", &v, NULL); avro_value_set_string(&v, pluginStatusChanged);
+    avro_value_get_by_name(&data, "lastChange", &v, NULL); avro_value_set_string(&v, nz(lastChange));
+    avro_value_get_by_name(&data, "lastRun", &v, NULL); avro_value_set_string(&v, nz(lastRun));
+    avro_value_get_by_name(&data, "name", &v, NULL); avro_value_set_string(&v, nz(dataName));
+    avro_value_get_by_name(&data, "nextRun", &v, NULL); avro_value_set_string(&v, nz(nextRun));
+    avro_value_get_by_name(&data, "pluginName", &v, NULL); avro_value_set_string(&v, nz(pluginName));
+    avro_value_get_by_name(&data, "pluginOutput", &v, NULL); avro_value_set_string(&v, nz(pluginOutput));
+    avro_value_get_by_name(&data, "pluginStatus", &v, NULL); avro_value_set_string(&v, nz(pluginStatus));
+    avro_value_get_by_name(&data, "pluginStatusChanged", &v, NULL); avro_value_set_string(&v, nz(pluginStatusChanged));
     avro_value_get_by_name(&data, "pluginStatusCode", &v, NULL); avro_value_set_int(&v, pluginStatusCode);
 
     if (serdes_schema_serialize_avro(schema, &record, &buffer, &length,
@@ -1615,8 +1462,8 @@ static int send_legacy_avro(char *bootstrap, const char *schema_registration_nam
     if (ca || cert || keyfile) {
         if (rd_kafka_conf_set(conf, "security.protocol", "SSL", errstr,
                               sizeof(errstr)) != RD_KAFKA_CONF_OK) goto cleanup;
-        /* Preserve legacy SSL verification setting. Review separately before production. */
-        rd_kafka_conf_set(conf, "enable.ssl.certificate.verification", "false", errstr, sizeof(errstr));
+        if (!kafkaSSLVerify)
+            rd_kafka_conf_set(conf, "enable.ssl.certificate.verification", "false", errstr, sizeof(errstr));
         if (ca && rd_kafka_conf_set(conf, "ssl.ca.location", ca, errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK) goto cleanup;
         if (cert && rd_kafka_conf_set(conf, "ssl.certificate.location", cert, errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK) goto cleanup;
         if (keyfile && rd_kafka_conf_set(conf, "ssl.key.location", keyfile, errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK) goto cleanup;
@@ -1683,7 +1530,7 @@ int send_ssl_avro_message_to_kafka(char *brokers, char *cacertificate,
                             pluginStatusChanged, pluginStatusCode);
 }
 
-static void shutdown_kafka_producer() {
+static void shutdown_kafka_producer(void) {
 	if (global_producer != NULL) {
 		writeLog("Flushing final Kafka messages...", 0, 0);
         	rd_kafka_flush(global_producer, 10000);

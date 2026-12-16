@@ -68,8 +68,6 @@ void detect_memory_type(char *out, size_t out_size) {
             if (strncmp(line, "MemTotal:", 9) == 0) {
             	char *p = line + 9;      // skip "MemTotal:"
             	p = ltrim(p);            // remove leading spaces
-            	/*snprintf(out, out_size, "physical (%s)", p);
-            	out[strcspn(out, "\n")] = 0;*/
 		p[strcspn(p, "\n")] = 0;      // remove newline BEFORE formatting
 		snprintf(out, out_size, "physical (%s)", p);
             	fclose(fp);
@@ -224,16 +222,6 @@ struct json_object* get_system_info(bool verbose) {
         json_object_put(cpu);
 
     // ---------------- MEMORY TYPE ----------------
-    /*char memtype[128] = "unknown";
-    read_first_line("/sys/devices/system/memory/memory0/uevent", memtype, sizeof(memtype));
-
-    struct json_object *memory = json_object_new_object();
-    add_if_known(memory, "type", memtype);
-
-    if ((!object_is_empty(memory)))
-        json_object_object_add(root, "memory", memory);
-    else
-        json_object_put(memory);*/
     // ---------------- MEMORY TYPE ----------------
     char memtype[128];
     detect_memory_type(memtype, sizeof(memtype));
@@ -254,7 +242,6 @@ struct json_object* get_system_info(bool verbose) {
     if (dir) {
         struct dirent *entry;
         while ((entry = readdir(dir))) {
-            //if ((entry->d_name[0] == '.') || (strncmp(entry->d_name, "loop", 4) == 0)) continue;
             if (entry->d_name[0] == '.') continue;
             if (strncmp(entry->d_name, "loop", 4) == 0) continue;
             if (strncmp(entry->d_name, "ram", 3) == 0) continue;
@@ -519,7 +506,6 @@ struct json_object* get_system_info(bool verbose) {
                     if (strncmp(line, "DEVTYPE=", 8) == 0) {
                         char *val = line + 8;
                         val[strcspn(val, "\n")] = 0;
-                        //strncpy(iftype, val, sizeof(iftype) - 1);
                         snprintf(iftype, sizeof(iftype), "%.*s", (int)sizeof(iftype) - 1, val);
                         break;
                     }

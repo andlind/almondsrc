@@ -37,7 +37,6 @@ from datetime import datetime, timedelta
 from jose import jwt
 from api.auth2fa import auth_blueprint
 # If you want to use ROPC login remove comment below
-#from api.auth.keycloak_ropc import KeycloakROPC
 # If you want redirect OAuthCodeFlow remove comment below
 from api.auth.oauth_code import OAuthCodeFlow
 from api import auth_config as config
@@ -64,12 +63,12 @@ scheduler_conf = []
 extra_conf = []
 api_available_conf = ['api.activeMods', 'api.adminUser', 'api.adminPassword', 'api.authProvider', 'api.authType', 'api.bindPort', 'api.dataDir','api.enableAliases', 'api.enableFile', 'api.enableGUI','api.enableLoginRedirect', 'api.enableMods', 'api.enableOauth','api.enableOtelExporter', 'api.enableOtelFileWatcher', 'api.enablePeriodicOtelExport', 'api.enableProxyCleaner','api.enableScraper', 'api.enableSSL','api.isContainer', 'api.isMetricsProxy', 'api.isProxy', 'api.localMetrics','api.metricsDir', 'api.multiMetrics', 'api.multiServer', 'api.otelExportInterval', 'api.otlpEndpoint', 'api.persistent2fa', 'api.proxyCleanerSeconds', 'api.showDashboard', 'api.sslCertificate', 'api.sslKey', 'api.startPage', 'api.stateType', 'api.useGUI', 'api.useProxyAlerting', 'api.userFile', 'api.useSSL', 'api.wsgi', 'data.jsonFile', 'data.metricsFile', 'scheduler.storeDir', 'scheduler.configFile', 'scheduler.dataDir', 'plugins.directory', 'plugins.declaration']
 
-scheduler_available_conf = ['almond.alertsToMail', 'almond.alertsToSlack', 'almond.api', 'almond.autodetectPlugins', 'almond.autoMemoryOptimization', 'almond.enableCollector', 'almond.enableIamAud', 'almond.enforeIAMRoles', 'almond.iamAud', 'almond.iamIssuer', 'almond.iamPublicKey', 'almond.iamRolesAccepted', 'almond.inventoryFileName', 'almond.logHealCommand', 'almond.port', 'almond.pushInterval', 'almond.pushPort', 'almond.pushUrl', 'almond.saveInventory', 'almond.standalone', 'almond.tryToHeal', 'almond.useMetricsPush', 'almond.usePush', 'almond.useSSL', 'almond.certificate', 'almond.key', 'collector.getPluginMetadata', 'collector.getPluginMetrics', 'collector.getServerData', 'collector.isVerbose', 'data.jsonFile', 'data.saveOnExit', 'data.metricsFile', 'data.metricsOutputPrefix', 'plugins.directory', 'plugins.declaration', 'scheduler.allowAllHosts', 'scheduler.useTLS', 'scheduler.certificate', 'scheduler.key','scheduler.confDir', 'scheduler.kafkaConfigFile', 'scheduler.logDir', 'scheduler.logToStdout', 'scheduler.logPluginOutput', 'scheduler.runGardenerAtStart','scheduler.storeResults', 'scheduler.format', 'scheduler.initSleepMs', 'scheduler.sleepMs', 'scheduler.kafkaAvro', 'scheduler.schemaName', 'scheduler.schemaRegistryUrl', 'scheduler.useExternal','scheduler.truncateLog', 'scheduler.truncateLogInterval', 'scheduler.tuneTimer', 'scheduler.tunerCycle', 'scheduler.tuneMaster', 'scheduler.dataDir', 'scheduler.storeDir', 'scheduler.hostName', 'scheduler.enableGardener', 'scheduler.gardenerScript', 'scheduler.gardenerRunInterval', 'scheduler.quickStart', 'scheduler.metricsOutputPrefix', 'scheduler.enableClearDataCache', 'scheduler.enableKafkaExport', 'scheduler.enableKafkaTag', 'scheduler.enableKafkaId', 'scheduler.kafkaStartId', 'scheduler.kafkaBrokers', 'scheduler.kafkaTopic', 'scheduler.kafkaTag', 'scheduler.enableKafkaSSL', 'scheduler.kafkaCACertificate', 'scheduler.kafkaProducerCertificate', 'scheduler.kafkaSSLKey', 'scheduler.useKafkaConfigFile','scheduler.clearDataCacheInterval', 'scheduler.dataCacheTimeFrame', 'scheduler.type', 'gardener.CleanUpTime']
+scheduler_available_conf = ['almond.alertsToMail', 'almond.alertsToSlack', 'almond.api', 'almond.autodetectPlugins', 'almond.autoMemoryOptimization', 'almond.enableCollector', 'almond.enableIamAud', 'almond.enforceIAMRoles', 'almond.iamAud', 'almond.iamIssuer', 'almond.iamPublicKeyFile', 'almond.iamNextPublicKeyFile', 'almond.iamProvider', 'almond.iamRequiredScope', 'almond.clientCA', 'almond.pushToken', 'scheduler.kafkaSSLVerify', 'almond.iamRolesAccepted', 'almond.inventoryFileName', 'almond.logHealCommand', 'almond.port', 'almond.pushInterval', 'almond.pushPort', 'almond.pushUrl', 'almond.saveInventory', 'almond.standalone', 'almond.tryToHeal', 'almond.useMetricsPush', 'almond.usePush', 'almond.useSSL', 'almond.certificate', 'almond.key', 'collector.getPluginMetadata', 'collector.getPluginMetrics', 'collector.getServerData', 'collector.isVerbose', 'data.jsonFile', 'data.saveOnExit', 'data.metricsFile', 'data.metricsOutputPrefix', 'plugins.directory', 'plugins.declaration', 'scheduler.allowAllHosts', 'scheduler.useTLS', 'scheduler.certificate', 'scheduler.key','scheduler.confDir', 'scheduler.kafkaConfigFile', 'scheduler.logDir', 'scheduler.logToStdout', 'scheduler.logPluginOutput', 'scheduler.runGardenerAtStart','scheduler.storeResults', 'scheduler.format', 'scheduler.initSleepMs', 'scheduler.sleepMs', 'scheduler.kafkaAvro', 'scheduler.schemaName', 'scheduler.schemaRegistryUrl', 'scheduler.useExternal','scheduler.truncateLog', 'scheduler.truncateLogInterval', 'scheduler.tuneTimer', 'scheduler.tuneCycle', 'scheduler.tuneMaster', 'scheduler.dataDir', 'scheduler.storeDir', 'scheduler.hostName', 'scheduler.enableGardener', 'scheduler.gardenerScript', 'scheduler.gardenerRunInterval', 'scheduler.quickStart', 'scheduler.metricsOutputPrefix', 'scheduler.enableClearDataCache', 'scheduler.enableKafkaExport', 'scheduler.enableKafkaTag', 'scheduler.enableKafkaId', 'scheduler.kafkaStartId', 'scheduler.kafkaBrokers', 'scheduler.kafkaTopic', 'scheduler.kafkaTag', 'scheduler.enableKafkaSSL', 'scheduler.kafkaCACertificate', 'scheduler.kafkaProducerCertificate', 'scheduler.kafkaSSLKey', 'scheduler.useKafkaConfigFile','scheduler.clearDataCacheInterval', 'scheduler.dataCacheTimeFrame', 'scheduler.type', 'gardener.CleanUpTime']
 
 users = {}
 hasToken=False
 usertoken = "None"
-current_version = '26.4.1'
+current_version = '26.4.2'
 
 auth_provider_name = "local"
 auth_init = False
@@ -95,33 +94,16 @@ start_page = 'admin'
 state_type='systemctl'
 user_secrets = {}
 
-#auth = HTTPBasicAuth()
 
 ## AUTH PROVIDERS ##
 #provider = KeycloakROPC(
-#    token_url=auth_config.KEYCLOAK_TOKEN_URL,
-#    client_id=auth_config.KEYCLOAK_CLIENT_ID,
-#    client_secret=auth_config.KEYCLOAK_CLIENT_SECRET
 #)
 #provider = OAuthCodeFlow(
-#    auth_url="http://localhost:8089/realms/almondmonitor/protocol/openid-connect/auth",
-#    token_url="http://localhost:8089/realms/almondmonitor/protocol/openid-connect/token",
-#    client_id=os.getenv("KEYCLOAK_CLIENT_ID"),
-#    client_secret=os.getenv("KEYCLOAK_CLIENT_SECRET"),
-#    redirect_uri="http://localhost:8015/callback"
 #)
 
 #provider = KeycloakProvider(
-#    frontend_base_url=auth_config.PROVIDER_FRONTEND_BASE_URL,
-#    backend_base_url=auth_config.PROVIDER_BACKEND_BASE_URL,
-#    realm=auth_config.PROVIDER_REALM,
-#    client_id=auth_config.PROVIDER_CLIENT_ID,
-#    client_secret=auth_config.PROVIDER_CLIENT_SECRET,
-#    redirect_uri=auth_config.PROVIDER_REDIRECT_URI
 #)
 
-#provider = ProviderFactory.create("keycloak", redirect_enabled=True, config=config)
-#auth = AuthService(provider)
 auth = None
 
 _DESCRIPTION_PATTERN = re.compile(r"\[([A-Za-z0-9_-]+)\][ \t]+(\S.*)")
@@ -175,7 +157,6 @@ def load_executable_roles():
                     for line in f:
                         line = line.strip()
                         if line.startswith('api.executableRoles=') or line.startswith('executableRoles='):
-                            # Format: api.executableRoles=admin,operator,viewer
                             # or: executableRoles=admin,operator,viewer
                             roles_str = line.split('=', 1)[1]
                             executable_roles = [r.strip() for r in roles_str.split(',') if r.strip()]
@@ -445,6 +426,8 @@ def delete_config_entry(conf, name):
 def rewrite_config(conf, newlines):
     if isinstance(newlines, str):
         newlines = [newlines]
+    if any(c in line for line in newlines for c in '\r\n\0'):
+        abort(400, description="Configuration values must be a single line.")
 
     updates = {}
     for line in newlines:
@@ -504,6 +487,7 @@ def read_conf():
     admin_password = ''
     admin_user = ''
     json_file = 'monitor.json'
+    data_dir = '/opt/almond/data'
 
     load_conf(False)
     for x in conf:
@@ -541,7 +525,6 @@ def read_conf():
                 if not auth_provider_name.lower() in ["keycloak", "entra", "auth0", "okta"]:
                     auth_provider_name = "local"
                 if auth_provider_name != config.AUTH_PROVIDER_NAME:
-                    #auth_provider_name = config.AUTH_PROVIDER_NAME
                     print("INFO: api.authProvider overrides value set in auth_config.py")
             if (x.find('enableOauth') > 0):
                 pos = x.find('=')
@@ -559,21 +542,13 @@ def read_conf():
                     enable_login_redirect = False
             if (x.find('localMetrics') > 0):
                 pos = x.find('=')
-                is_local_metrics = x[pos01:].strip().lower()
+                is_local_metrics = x[pos+1:].strip().lower()
                 if is_local_metrics in ["0", "false", "off"]:
                     local_metrics_only = False
                 else:
                     local_metrics_only = True
             if (x.find('multiServer') > 0):
                 pos = x.find('=')
-                #multi = x[pos+1]
-                #if (isinstance(int(multi), int)):
-                #    if (int(multi) > 0):
-                #        standalone = False
-                #    else:
-                #        standalone = True
-                #else:
-                #    standalone = False
                 proxy_enabled = x[pos+1:].strip().lower()
                 if proxy_enabled in ["1", "true"]:
                      standalone = False
@@ -585,14 +560,6 @@ def read_conf():
                 data_dir = x[pos+1:].rstrip()
             if (x.find('useGUI') > 0):
                 pos = x.find('=')
-                #usegui = x[pos+1]
-                #if (isinstance(int(usegui), int)):
-                #    if (int(usegui) > 0):
-                #        enable_gui = True
-                #    else:
-                #        enable_gui = False
-                #else:
-                #    enable_gui = False
                 usegui = x[pos+1:].strip().lower()
                 if usegui in ["1", "true"]:
                      enable_gui = True
@@ -624,13 +591,12 @@ def read_conf():
             if (x.find('directory') > 0):
                 pos = x.find('=')
                 plugins_directory = x[pos+1:].rstrip()
-            if (x.find('declarations') > 0):
+            if (x.find('declaration') > 0):
                 pos = x.find('=')
-                delcaration_file = x[pos+1:].rstrip()
+                declaration_file = x[pos+1:].strip()
 
     jasonFile = data_dir + '/' + json_file
     if (len(admin_user) > 0) and (len(admin_password) > 4):
-        #session['user'] = admin_user
         logger.info("Resetting credentials for configured admin user.")
         result = set_new_password(admin_user, admin_password)
         if result == "Credentials updated.":
@@ -641,7 +607,6 @@ def read_conf():
 def list_available_plugins():
     global plugins_directory
 
-    #plugin_list = next(walk("/usr/local/nagios/libexec"), (None, None, []))[2]
     plugin_list = next(walk(plugins_directory), (None, None,  []))[2]
     if 'utils.sh' in plugin_list:
         plugin_list.remove('utils.sh')
@@ -822,7 +787,6 @@ def execute_plugin_object(id, token):
     
     if (almond_api):
         #if in container
-        #container_ip = socket.gethostbyname(socket.gethostname())
         if is_container:
             container_ip = socket.gethostbyname(socket.gethostname())
         clientSocket = None
@@ -836,7 +800,6 @@ def execute_plugin_object(id, token):
             #if in container
             if is_container:
                 clientSocket.connect((container_ip, almond_port))
-                #print("DEBUG: clientSocket.connect(%s, %s)" % container_ip, almond_port)
             else:
                 clientSocket.connect(("127.0.0.1",almond_port))
         except socket.gaierror as e:
@@ -862,7 +825,6 @@ def execute_plugin_object(id, token):
         if not len(retVal):
             print ("No retVal len\n")
         # Return value
-        #print(retVal.decode())
         return 0;
     else:
         print ("Almond api is not enabled.")
@@ -917,147 +879,47 @@ def get_logs(dir):
     logfiles = next(walk(dir), (None, None, []))[2]
     return logfiles
 
-#def set_graph_names():
-#    global plugins, graph_names
 #
-#    graph_names = {}
-#    load_plugins()
-#    for plugin in plugins:
-#        this_name = ''
-#        this_val = ''
-#        try:
-#           end_pos = plugin.index(']')
-#        except ValueError:
-#            end_pos = -1
-#        if end_pos > 0:
-#            this_val = plugin[1:end_pos].strip()
-#            if not 'service_name' in this_val:
-#                pos = plugin.find(';')
-#                this_name = plugin[end_pos+1:pos].strip()
-#                graph_names[this_name] = this_val
 
-#def get_graph_data(name):
-#    global graph_names
 #
 #    # enabled?
 #    # where?
-#    uptime_percentage = 0.0
-#    count = 0
-#    oks = 0
-#    set_graph_names()
-#    data_name = graph_names[name];
-#    filename = '/opt/almond/data/metrics/' + data_name;
-#    if os.path.isfile(filename):
-#        graph_file = open(filename, 'r')
-#        d_dates = []
-#        d_lines = []
-#        for line in graph_file:
-#            count += 1
-#            if 'OK' in line:
-#                oks += 1
-#            l_data = line.split("|")
-#            d_data = {}
-#            if (len(l_data) > 1):
-#                d_key = ''
-#                d_value = ''
-#                l_date = l_data[0].split(",")[0]
-#                d_dates.append(l_date)
-#                l_stats = l_data[1]
-#                data_lines = l_stats.split("=")
-#                if not data_lines[0].isnumeric():
-#                    d_key = data_lines[0]
-#                    d_val = data_lines[1].split(";")[0]
-#                    d_float = re.findall(r'\d+\.\d+', d_val)
-#                    try:
-#                        d_data[d_key] = d_float[0]
-#                    except IndexError:
-#                        d_int = re.sub('[^0-9]','', d_val)
-#                        if not d_int.isnumeric():
-#                            d_int = "0"
-#                        d_data[d_key] = d_int
-#                    d_lines.append(d_data)
-#            else:
 #                # Does not have metrics
-#                l_date = l_data[0].split(",")[0]
-#                try:
-#                    l_output = l_data[0].split(",")[2]
-#                except IndexError as error:
-#                    logger.error("List index of of range: %s", error)
-#                    l_output = "UNKOWN: Howru internal error"
-#                l_output = l_output.lower().strip()
-#                if ('ok') in l_output:
-#                    ret_val = 0
-#                elif ('warning') in l_output:
-#                    ret_val = 1
-#                elif ('critical') in l_output:
-#                    ret_val = 2
-#                else:
-#                    ret_val = -1
-#                d_dates.append(l_date)
-#                d_data['returnValue'] = ret_val
-#                d_lines.append(d_data)
-#    else:
-#        print ("Not found")
-#    uptime_percentage = round(oks/count * 100, 2)
-#    return d_dates, d_lines, uptime_percentage
 
 def restart_api():
     p = subprocess.Popen(['/opt/almond/www/api/rs.sh'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
-#def requires_auth():
-#    def wrapper(f):
-#        @wraps(f)
-#        def decorated(*args, **kwargs):
-#            if 'auth' not in flask.session:
-#                return unauthorized_abort()
-#            else:
-#                if flask.session['first_login']:
-#                    return f(*args, **kwargs)
-#                else:
-#                    return flask.render_template('password.html')
-#        return decorated
-#    return wrapper
 
-#user = 'admin'
-#pw = 'admin'
 #
 #users = {
-#        user: generate_password_hash(pw)
 #}
 
-#@auth.verify_password
 def beautify_json(text):
     import re
-    from markupsafe import Markup
-    
-    # 1. Find the JSON part: {"key":"val", "key2":"val2"}
-    json_match = re.search(r'\{(.*?)\}', str(text))
-    if not json_match:
-        return text # Return as is if no JSON found
+    from markupsafe import Markup, escape
 
-    inner_content = json_match.group(1)
-    
-    # 2. Find every "key":"value" pair inside that content
-    # This regex looks for: "any_chars" : "any_chars"
+    source = str(text)
+    blocks = list(re.finditer(r'\{(.*?)\}', source))
+    if not blocks:
+        return text
+
+    # Every "key":"value" pair inside a {json} block becomes a tag; all text is escaped.
     pair_pattern = r'"([^"]+)"\s*:\s*"([^"]+)"'
-    
-    # Create a list of span boxes for each pair found
-    tags_html = ""
-    for key, value in re.findall(pair_pattern, inner_content):
-        tags_html += f'<span class="plugin-tag">{key}:{value}</span>'
-    
-    # 3. Replace the original {json} block with our new string of boxes
-    # We remove the old {json} string and put the boxes in its place
-    result = re.sub(r'\{.*?\}', tags_html, str(text))
-    
-    return Markup(result)
+    parts = []
+    last = 0
+    for block in blocks:
+        parts.append(escape(source[last:block.start()]))
+        for key, value in re.findall(pair_pattern, block.group(1)):
+            parts.append(Markup('<span class="plugin-tag">{}:{}</span>').format(key, value))
+        last = block.end()
+    parts.append(escape(source[last:]))
+    return Markup('').join(parts)
 
 @admin_page.route('/almond/admin/metrics/<file_name>')
 def view_metrics(file_name, user_image=None):
     # Determine basic vars for the skeleton
     target_host = request.args.get('host')
-    user_image = '/static/howru.png' if target_host else '/static/almond_small.png'
-    #is_monitor = file_name.endswith(metrics_file_name)
+    user_image = '/static/howru_logo.png' if target_host else '/static/almond_small.png'
     is_monitor = (
         file_name == metrics_file_name or 
         file_name == 'Current metrics' or 
@@ -1076,127 +938,37 @@ def view_metrics(file_name, user_image=None):
         metrics_back_url=url_for("admin_page.index", page="metrics")
     )
 
-#@admin_page.route('/almond/admin/metrics_old/<file_name>')
-#def view_metrics_full(file_name, return_list=None, user_image=None):
-#    actual_file_path = None
 #
-#    if return_list is None:
-#        if file_name == metrics_file_name or file_name == 'Current metrics':
-#             actual_file_path = f"{store_dir}/{metrics_file_name}"
-#        else:
-#             target_host = request.args.get('host')
-#             if target_host:
-#                 hostname = target_host.split('.')[0]
-#             else:
-#                 this_data = load_status_data()
-#                 hostname = this_data['host']['name'].split('.')[0]
-#             if file_name.startswith(f"{hostname}_"):
-#                 exact_file_name = file_name
-#             else:
-#                 exact_file_name = f"{hostname}_{file_name}"
 #
-#             actual_file_path = f"{store_dir}/{exact_file_name}"
 #
 #        # Now just open the file directly!
-#        if not os.path.exists(actual_file_path):
-#            return f"Error: Could not find log file {actual_file_path}", 404
 #
-#        try:
-#            with open(actual_file_path, 'r') as f:
-#                return_list = f.readlines()
 #            
-#            if not actual_file_path.endswith(metrics_file_name):
-#                return_list.reverse()
-#        except Exception as e:
-#            return f"Error opening file: {str(e)}", 500
 #
-#    if user_image is None:
-#        if target_host:
-#            user_image = '/static/howru.png'
-#        else:
-#            user_image = '/static/almond_small.png'
-#    else:
-#        user_image = '/static/almond_small.png'
 #
 #    # Check if this is the current metrics file
-#    is_monitor = (actual_file_path or file_name).endswith(metrics_file_name)
-#    parsed_logs = []
 #    
 #    # --- HANDLING FOR CURRENT METRICS (PROMETHEUS FORMAT) ---
-#    if is_monitor:
 #        # Regex to capture: metric_name{labels} value
-#        promo_pattern = re.compile(r"^(.*?)\{(.*?)\}\s+(.*)$")
 #        
-#        for line in return_list:
-#            line = line.strip()
-#            if not line:
-#                continue
 #                
-#            match = promo_pattern.search(line)
-#            if match:
 #                parsed_logs.append({
 #                    'metric': match.group(1),
 #                    'labels': match.group(2),
 #                    'value': match.group(3)
 #                })
-#            else:
 #                # Fallback if line doesn't match expected pattern
-#                parsed_logs.append({'raw': line})
 #                
 #        return render_template(
-#            'metrics_an.html',
-#            file=file_name,
-#            user_image=user_image,
-#            is_monitor=True, # Pass flag to frontend
-#            logs=parsed_logs
 #        )
 #        
 #    # --- HANDLING FOR HISTORICAL LOGS (NAGIOS FORMAT) ---
-#    timestamps = []
-#    history = [] 
-#    num_pattern = re.compile(r"([-+]?\d*\.\d+|\d+)")
-#    status_codes = {'OK': 0, 'WARNING': 1, 'CRITICAL': 2, 'UNKNOWN': 3}
 #
-#    for line in return_list:
-#        line = line.replace('\n', '').strip()
-#        if not line:
-#            continue
 #            
-#        parts = line.split('|')
-#        main_part = parts[0].strip()
-#        perf_part = parts[1].strip() if len(parts) > 1 else ""
 #        
-#        try:
-#            main_split = [x.strip() for x in main_part.split(',', 2)]
-#            if len(main_split) >= 3:
-#                date_str, plugin, message = main_split[0], main_split[1], main_split[2]
-#            else:
-#                date_str, plugin, message = main_split[0], "Unknown", main_part
 #            #status = message.split(' ')[0]
-#            known_statuses = ['OK', 'WARNING', 'CRITICAL', 'UNKNOWN']
-#            status = "UNKNOWN" # Default fallback
-#            clean_message = message.replace(':', ' ').replace('-', ' ').replace('.', ' ').replace(',', ' ')
-#            for word in clean_message.split():
-#                if word.upper() in known_statuses:
-#                    status = word.upper()
-#                    break
-#        except Exception:
-#            continue
 #            
-#        current_metrics = {}
-#        if perf_part:
-#            metrics = perf_part.split()
-#            for metric_str in metrics:
-#                if '=' in metric_str:
-#                    label, val_data = metric_str.split('=', 1)
-#                    label = label.replace("'", "").replace('"', "") 
-#                    raw_val = val_data.split(';')[0]
-#                    match = num_pattern.search(raw_val)
-#                    if match:
-#                        current_metrics[label] = float(match.group(1))
 #
-#        if not current_metrics:
-#            current_metrics['return_code'] = status_codes.get(status, 3)
 #
 #        parsed_logs.append({
 #            'date': date_str,
@@ -1206,30 +978,13 @@ def view_metrics(file_name, user_image=None):
 #            'perf': perf_part
 #        })
 #        
-#        if current_metrics:
-#            date_parts = date_str.split(' ')
-#            time_label = date_parts[3] if len(date_parts) > 3 else date_str
-#            timestamps.append(time_label)
-#            history.append(current_metrics)
 #
-#    timestamps.reverse()
-#    history.reverse()
 #
-#    all_metric_names = set()
-#    for h in history:
-#        all_metric_names.update(h.keys())
 #        
-#    colors = ['#007bff', '#28a745', '#dc3545', '#ffc107', '#17a2b8', '#6610f2', '#e83e8c', '#fd7e14']
-#    charts_data = []
 #    
 #    # Build a separate chart config for each metric
-#    for idx, metric_name in enumerate(sorted(all_metric_names)):
-#        data = []
-#        for h in history:
-#            data.append(h.get(metric_name, None))
 #            
 #        # Create a safe HTML ID for the canvas element (no spaces or special chars)
-#        safe_id = re.sub(r'\W+', '_', metric_name)
 #            
 #        charts_data.append({
 #            'id': f"chart_{safe_id}",
@@ -1239,14 +994,6 @@ def view_metrics(file_name, user_image=None):
 #        })
 #
 #    return render_template(
-#        'metrics_an.html', 
-#        file=file_name,
-#        user_image=user_image,
-#        is_monitor=False,
-#        logs=parsed_logs,
-#        chart_labels=json.dumps(timestamps),
-#        charts_data=charts_data,                     # For the Jinja HTML loop
-#        charts_data_json=json.dumps(charts_data)     # For the JavaScript loop
 #    )
 
 @admin_page.route('/almond/admin/metrics/get/<file_name>')
@@ -1336,7 +1083,7 @@ def _handle_change_credentials():
     data = load_status_data()
     info_data = get_status(data)
     if "No data file" in info_data:
-        return 403, "No data file"
+        return "No data file", 403
     status = get_infostr(info_data)
     env_status = get_sys_info()
     current_user_roles = get_session_user_roles()
@@ -1638,14 +1385,16 @@ def _handle_addconf():
     config_name = request.form['conf_item']
     config_value = request.form['conf_value']
     config_file = ""
+    write_conf = []
+    info = ""
     if config_type == "api":
         config_file = api_conf_file
     elif config_type == "almond":
-        config_file = almod_conf_file
+        config_file = almond_conf_file
     if not config_file == "":
         if not (len(config_value) == 0):
             line = config_name.strip() + "=" + config_value.strip()
-            write_conf = rewrite_config(config_file, line)
+            write_conf = rewrite_config(config_file, [line])
             info = "Line added to configuration"
             logger.info(info)
         else:
@@ -1729,9 +1478,12 @@ def _handle_show_log():
         limit = 100
 
     limit = max(1, min(limit, 5000))
-    file_name = "/var/log/almond/" + log_selection
+    log_dir = "/var/log/almond"
+    file_name = os.path.join(log_dir, log_selection)
+    if os.path.basename(log_selection) != log_selection or not os.path.isfile(file_name):
+        abort(404, description="Log file not found.")
 
-    with open(file_name, "r") as file:
+    with open(file_name, "r", errors="replace") as file:
         lines = deque(file, maxlen=limit)
 
     log = list(reversed(lines))
@@ -1753,7 +1505,10 @@ SUPPORTED_API_ACTIONS = READ_API_ACTIONS | EXECUTE_API_ACTIONS | {6, 7, 8, 11, 1
 def _current_oauth_token():
     if get_session_user().get("provider") == "local":
         return None
-    tokens = get_tokens(configured_oauth_provider(), refresh=True)
+    provider = configured_oauth_provider()
+    if provider is None or not provider.almond_bearer_enabled:
+        return None
+    tokens = get_tokens(provider, refresh=True)
     return tokens.get("access_token") if tokens else None
 
 
@@ -1807,10 +1562,24 @@ def _handle_actionapi():
                 data="A valid Almond token is required. Supply a token or sign in again via OAuth.",
                 avatar=ADMIN_AVATAR,
             ), 403
-    return _send_admin_api_request(json.dumps(payload), session_token)
+    expects_metrics = action_id == 4 or (action_id == 12 and payload["name"] == "metrics")
+    return _send_admin_api_request(json.dumps(payload), session_token, expects_metrics=expects_metrics)
 
 
-def _send_admin_api_request(action_str, session_token):
+def _looks_like_prometheus_text(body):
+    """Recognize the first sample in a metrics response from older Almond builds."""
+    for line in body.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            return re.fullmatch(
+                r'[a-zA-Z_:][a-zA-Z0-9_:]*(?:\{.*\})?[ \t]+'
+                r'(?:[+-]?(?:Inf|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)|NaN)'
+                r'(?:[ \t]+-?\d+)?', line
+            ) is not None
+    return True  # An empty exposition or one containing only comments is valid.
+
+
+def _send_admin_api_request(action_str, session_token, *, expects_metrics=False):
     """Send an API payload and render its HTTP response or connection error."""
     if almond_api:
         logger.info("Almond API enabled, preparing request.")
@@ -1894,16 +1663,20 @@ def _send_admin_api_request(action_str, session_token):
                     errors=1,
                     avatar=ADMIN_AVATAR
                 )
-            content_type = response.getheader("Content-Type", "").lower()
-            if "application/json" in content_type:
-                json_data = json.loads(retVal)
-
-                formatted_data = json.dumps(
-                    json_data,
-                    indent=2,
-                    ensure_ascii=False
-                )
-            elif "text/plain" in content_type:
+            content_type = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
+            errors = 0
+            if content_type == "application/json":
+                try:
+                    json_data = json.loads(retVal)
+                except json.JSONDecodeError:
+                    if not expects_metrics or not _looks_like_prometheus_text(retVal):
+                        raise
+                    formatted_data = retVal
+                else:
+                    formatted_data = json.dumps(json_data, indent=2, ensure_ascii=False)
+                    if expects_metrics and isinstance(json_data, dict) and "return_info" in json_data:
+                        errors = 1
+            elif content_type in {"text/plain", "application/openmetrics-text"}:
                 formatted_data = retVal
             else:
                 logger.warning("Unexpected Almond API Content-Type: %s",content_type)
@@ -1915,7 +1688,7 @@ def _send_admin_api_request(action_str, session_token):
                 "actionapi.html",
                 user_image=ADMIN_IMAGE,
                 data=formatted_data,
-                errors=0,
+                errors=errors,
                 avatar=ADMIN_AVATAR
             )
 
@@ -2405,5 +2178,5 @@ def index():
 
     handler = ADMIN_PAGE_HANDLERS.get(page)
     if handler is None:
-        return page
+        abort(404)
     return handler()

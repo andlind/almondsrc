@@ -57,9 +57,9 @@ void free_plugin_declarations(void);
 void destroy_mutexes(void);
 
 char *trim(char *s);
-void setApiCmdFile(char * name, char * value);
+int setApiCmdFile(const char *verb, const char *value);
 void rescheduleChecks();
-void createUpdateFile(PluginItem *item, char name[3]);
+void run_plugin_releasing_lock(PluginItem *item);
 void apiReadFile(char *fileName, int type);
 char* createRunArgsStr(int num, const char* str);
 void constructSocketMessage(const char* key, const char* value);
@@ -67,7 +67,5 @@ char* getKafkaTopic();
 int get_thread_count();
 int get_fd_count();
 int check_plugin_conf_file(char *declarationFile);
-void add_plugin_pid(pid_t pid);
-void remove_plugin_pid(pid_t pid);
 
 #endif // MAIN_H

@@ -66,6 +66,7 @@ void process_kafka_producer_certificate(ConfVal);
 void process_kafka_start_id(ConfVal);
 void process_kafka_tag(ConfVal);
 void process_almond_key(ConfVal);
+void process_almond_client_ca(ConfVal);
 void process_data_dir(ConfVal);
 void process_log_dir(ConfVal);
 void process_log_plugin_output(ConfVal);

@@ -1,5 +1,7 @@
 #!/usr/bin/python3
 import secrets
+import hmac
+import html
 import ipaddress
 import glob
 import random
@@ -15,6 +17,7 @@ import hashlib
 import re
 import shutil
 import smtplib
+import ssl
 import tempfile
 import urllib.request
 import urllib.error
@@ -43,6 +46,8 @@ from api.login_handler import clear_session, create_session, handle_oauth_login
 MAX_ARCHIVE_SIZE = 100 * 1024 * 1024
 MAX_EXTRACTED_SIZE = 500 * 1024 * 1024
 MAX_ARCHIVE_FILES = 1000
+MAX_RECEIVE_SIZE = 32 * 1024 * 1024
+receive_token = os.environ.get("HOWRU_RECEIVE_TOKEN", "")
 
 app = flask.Flask(__name__)
 app.config["DEBUG"] = False
@@ -223,7 +228,7 @@ crit_quotes = ["I'm not fine", "I feel sick, please call the doctor", "Not good,
 
 MAX_META_READ = 64 * 1024  # read first 64 KB for metadata
 
-current_version = '26.4.1'
+current_version = '26.4.2'
 __STARTED__ = datetime.datetime.now()
 
 app.secret_key = os.environ.get('HOWRU_SECRET_KEY')
@@ -277,7 +282,10 @@ def findPos(entry):
     return pos + 1
 
 def parse_line(line):
-    key, value = line.strip().split('=', 1)
+    line = line.strip()
+    if not line or line.startswith('#') or '=' not in line:
+        return None, None
+    key, value = line.split('=', 1)
     return key.strip(), value.strip()
 
 def bool_from_value(value):
@@ -421,8 +429,10 @@ def send_email_alert(smtp_url, username, password, from_addr, to_addr, subject, 
             server = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=10)
         else:
             server = smtplib.SMTP(smtp_server, smtp_port, timeout=10)
+            server.ehlo()
             if parsed.scheme == "smtp" and server.has_extn("STARTTLS"):
-                server.starttls()
+                server.starttls(context=ssl.create_default_context())
+                server.ehlo()
         if username:
             server.login(username, password or "")
         server.sendmail(from_addr, [to_addr], email_message.as_string())
@@ -603,12 +613,11 @@ def proxy_alert_if_needed(raw_data):
 
 def make_filename(hostname, datatype):
     ts = time.strftime("%Y%m%d-%H%M%S")
-    safe = "".join(c for c in hostname if c.isalnum() or c in "-_.")
+    safe = "".join(c for c in hostname if c.isalnum() or c in "-_.").lstrip(".") or "unknown-host"
     if datatype == "json":
     	return os.path.join(data_dir, f"{safe}.json")
     else:
         return os.path.join(metrics_dir, f"{safe}.metrics")
-    #return os.path.join(data_dir, f"{safe}-{ts}.json")
 
 def clean_proxy_directory(path, max_age_seconds):
     global proxy_cleaner_seconds, multi_server
@@ -618,6 +627,8 @@ def clean_proxy_directory(path, max_age_seconds):
         full_path = os.path.join(path, filename)
         if not os.path.isfile(full_path):
             continue
+        if not filename.endswith(('.json', '.metrics', '.prom')) or full_path == proxy_alert_state_file:
+            continue
         file_age = now - os.path.getmtime(full_path)
         if file_age > proxy_cleaner_seconds:
             try:
@@ -625,52 +636,6 @@ def clean_proxy_directory(path, max_age_seconds):
                 logger.info(f"[proxy_cleaner] Proxy cleaner removed file: {full_path}")
             except Exception as e:
                 logger.warning(f"[proxy_cleaner] Proxy cleaner failed to remove {full_path}: {e}")
-
-def check_config():
-    """Background thread to monitor the configuration file."""
-    global stop_background_thread
-    global almond_conf_file
-    global howru_conf_file
-    global sleep_time
-    global logger
-    use_api_conf = False
-    logger.info("[Check_conf_thread] Starting...")
-    howru_last_modified = 0
-    threshold = 5
-    almond_last_modified = os.path.getmtime(almond_conf_file)
-    if (os.path.isfile(howru_conf_file)):
-        use_api_conf = True
-        howru_last_modified = os.path.getmtime(howru_conf_file)
-    while not stop_background_thread:
-
-        change_detected = False
-        logger.info("[Check_conf_thread] Check for configuration changes in almond.conf")
-        try:
-            current_modified = os.path.getmtime(almond_conf_file)
-            if abs(current_modified != almond_last_modified) > threshold:
-                print("Config change detected. Reload config.")
-                logger.info("Change of configuration detected.")
-                change_detected = True
-                almond_last_modified = current_modified
-        except Exception as e:
-            logger.error(f"Failed to access {almond_conf_file}: {e}")
-
-        if use_api_conf:
-            logger.info("[Check_conf_thread] Check for configuration changes in api.conf")
-            try:
-                current_modified = os.path.getmtime(howru_conf_file)
-                if abs(current_modified != howru_last_modified) > threshold:
-                    logger.info("[Check_conf_thread] Change in api.conf detected")
-                    change_detected = True
-                    howru_last_modified = current_modified
-            except:
-                logger.error(f"Failed to access {howru_conf_file}: {e}")
-        
-        if change_detected:
-            logger.info("[Check_conf_thread] Reload configurations")
-            change_detected = False
-        time.sleep(sleep_time)  
-
 
 def load_allowed_hosts(filename=None):
     """Load client IPs/CIDRs from a stable path, never from the current cwd."""
@@ -716,12 +681,15 @@ def run_mods():
 
     while not stop_background_thread:
         for x in mods_list:
-            c_file = mods_dir + x
+            x = os.path.basename(x.strip())
+            if not x:
+                continue
+            c_file = os.path.join(mods_dir, x)
             if (os.path.isfile(c_file)):
                 logger.info('Found mod ' + x)
                 try:
                     mod = subprocess.Popen(c_file, stdout=subprocess.PIPE)
-                    output, _ = mod.communicate()
+                    output, _ = mod.communicate(timeout=300)
                     rc = mod.returncode
                     if rc != 0:
                         logger.critical(f'Mod {x} returned error: {output.decode()}.')
@@ -729,17 +697,22 @@ def run_mods():
                         logger.info(f'Mod {x} has run successfully.')
 
                 except FileNotFoundError:
-                    logger.error('Could not find mod{x}.')
+                    logger.error(f'Could not find mod {x}.')
+                except subprocess.TimeoutExpired:
+                    mod.kill()
+                    logger.error(f'Mod {x} timed out and was stopped.')
                 except Exception as e:
-                    logger.exception('An error occurred while running mod {x}: {str(e)}')
+                    logger.exception(f'An error occurred while running mod {x}: {e}')
         time.sleep(sleep_time)
 
 def load_aliases():
     global aliases, logger
     if os.path.isfile('/etc/almond/aliases.conf'):
         logger.info("Reading aliases from '/etc/almond/aliases'")
-        df = open('/etc/almond/aliases.conf', 'rt')
-        lines = df.read().split('\n')
+        with open('/etc/almond/aliases.conf', 'rt') as df:
+            lines = df.read().split('\n')
+        del aliases[:]
+        del valid_aliases[:]
         for l in lines:
             l = l.strip()
             if not l:
@@ -755,7 +728,7 @@ def load_aliases():
 def load_conf():
     global bindPort, multi_server, multi_metrics, metrics_dir, enable_file, enable_cleaner, data_file, data_dir, enable_ssl,start_page, enable_gui, enable_mods, export_file,full_metrics_file_name
     global ssl_certificate, run_with_wsgi, ssl_key, enable_scraper, proxy_cleaner_seconds, mods_list, admin_auth_type, is_container, persistent_2fa, show_dashboard, enable_otlp_exporter
-    global enable_otlp_file_watch, enable_otlp_periodic_export, otlp_export_interval
+    global enable_otlp_file_watch, enable_otlp_periodic_export, otlp_export_interval, receive_token
  
     config = {}
     have_api_conf = os.path.isfile('/etc/almond/api.conf')
@@ -763,12 +736,16 @@ def load_conf():
         with open("/etc/almond/api.conf", "r") as conf:
             for line in conf:
                 key, value = parse_line(line)
+                if key is None:
+                    continue
                 config[key] = value
     else:
         try:
            with open("/etc/almond/almond.conf", "r") as conf:
                for line in conf:
                    key, value = parse_line(line)
+                   if key is None:
+                       continue
                    config[key] = value
         except OSError:
             logger.error("Could not load configuration file. It does not seem to exist!")
@@ -778,7 +755,6 @@ def load_conf():
     json_file = config.get('data.jsonFile', '/opt/almond/data/almond_monitor.json')
     data_dir = config.get('api.dataDir', '/opt/almond/data') 
     full_metrics_file_name = config.get('data.metricsFile', 'monitor.metrics')
-    #enable_mods = bool(int(config.get('api.enableMods', 0)))
     raw_value = config.get('api.enableMods', 'false').strip().lower()
     if (raw_value) in ["1", "true", "yes"]:
         enable_mods = True
@@ -788,15 +764,14 @@ def load_conf():
     bindPort = int(config.get('api.bindPort', 80))
     logger.info("Howru will use port " + str(bindPort))
     proxy_cleaner_seconds = int(config.get('api.proxyCleanerSeconds', 360))
+    receive_token = os.environ.get('HOWRU_RECEIVE_TOKEN') or config.get('api.receiveToken', '')
     if config.get('api.multiServer') is not None:
         is_proxy = config.get('api.multiServer', '0').strip().lower()
-    	#multi_server = bool(int(config.get('api.multiServer',0)))
         if is_proxy in ["1", "true", "yes", "on"]:
             multi_server = True
         else:
             multi_server = False
     elif config.get('api.isProxy') is not None: 
-        #multi_server = bool(int(config.get('api.isProxy', 0)))
         is_proxy = config.get('api.isProxy', '0')
         if is_proxy.strip() in ["1", "true", "yes", "sure"]:
             multi_server = True
@@ -824,9 +799,7 @@ def load_conf():
             multi_metrics = True
         else:
             multi_metrics = False
-        #multi_metrics = bool(int(config.get('api.multiMetrics', 0)))
     elif config.get('api.isMetricsProxy') is not None:
-        #multi_metrics = bool(int(config.get('api.isMetricsProxy', 0)))
         m_proxy = config.get('api.isMetricsProxy', '0').strip().lower()
         if m_proxy in ["1", "true", "yes", "sure"]:
             multi_metrics = True
@@ -835,32 +808,24 @@ def load_conf():
     else:
         multi_metrics = False
     if config.get('api.wsgi') is not None:
-        #run_with_wsgi = bool(int(config.get('api.wsgi', 0)))
         wsgi_val = config.get('api.wsgi', 'false').strip().lower()
         if wsgi_val in ["1", "true", "yes", "on"]:
             run_with_wsgi = True
         else:
             run_with_wsgi = False
-    #enable_file = bool(int(config.get('api.enableFile', 0)))
-    #enable_ssl = bool(int(config.get('api.enableSSL', 0)))
     raw_enable_file = config.get('api.enableFile', 'false')
     if raw_enable_file in ["1", "true", "yes"]:
         enable_file = True
     else:
         enable_file = False
-    r_enable_ssl = config.get('api.enableSSL', 'false')
+    r_enable_ssl = config.get('api.enableSSL', config.get('api.useSSL', 'false'))
     if r_enable_ssl in ["1", "true", "yes"]:
         enable_ssl = True
     else:
         enable_ssl = False 
     if config.get('api.enableGUI') is not None:
-        #enable_gui = bool(int(config.get('api.enableGUI', 1)))
         use_gui = config.get('api.enableGUI', 'true')
     else:
-        #if config.get('api.useGUI') is None:
-        #    enable_gui = True
-        #else:
-        #    enable_gui = bool(int(config.get('api.useGUI', 1)))
         use_gui = 'true'
     if use_gui in ["1", "true", "yes"]:
         enable_gui = True
@@ -876,19 +841,16 @@ def load_conf():
     if config.get('api.sslKey') is not None:
         ssl_key = config.get('api.sslKey', '/opt/almond/www/api/certificate.key')
     start_page = config.get('api.startPage', 'api')
-    #enable_scraper = bool(int(config.get('api.enableScraper', 1)))
     r_scraper = config.get('api.enableScraper', 'true')
     if r_scraper in ["1", "true", "yes", "on"]:
         enable_scraper = True
     else:
-        enable_scaper = False
-    #is_container = bool(int(config.get('api.isContainer', 0)))
+        enable_scraper = False
     r_is_container = config.get('api.isContainer', 'false')
     if r_is_container in ["1", "true", "yes"]:
         is_container = True
     else:
         is_container = False
-    #persistant_2fa = bool(int(config.get('api.persistant2fa',0)))
     two_factor_auth_per = config.get('api.persistent2fa', 'false').strip().lower()
     if two_factor_auth_per in ["1", "true", "yes", "on"]:
         persistent_2fa = True
@@ -924,7 +886,6 @@ def load_conf():
     global use_proxy_alerting
     use_proxy_alerting = bool_from_value(use_proxy_alerting_config)
 
-    #enable_aliases = bool(int(config.get('api.enableAliases', 0)))
     r_aliases = config.get('api.enableAliases', 'false')
     if r_aliases in ["1", "true", "yes", "on"]:
         enable_aliases = True
@@ -955,8 +916,7 @@ def useCertificate():
 
 def getCertificates():
     global ssl_certificate, ssl_key
-    ret_val = "('" + ssl_certificate + "', '" + ssl_key + "')"
-    return eval(ret_val)
+    return (ssl_certificate, ssl_key)
 
 def check_config():
     """Background thread to monitor the configuration file."""
@@ -996,7 +956,7 @@ def check_config():
                     logger.info("[Check_conf_thread] Change in api.conf detected")
                     change_detected = True
                     howru_last_modified = current_modified
-            except:
+            except Exception as e:
                 logger.error(f"Failed to access {howru_conf_file}: {e}")
 
         if change_detected and not is_reloading:
@@ -1008,30 +968,8 @@ def check_config():
             is_reloading = True
         time.sleep(sleep_time)
 
-def get_sys_info():
-    now = datetime.datetime.now()
-    uptime = str(now - __STARTED__)
-    uptime = uptime.split('.', 1)[0]
-
-    uname = platform.uname()
-    proc_type = uname[5]
-    if proc_type == '':
-        proc_type = uname[4];
-
-    return { 'uptime': uptime,
-             'python_version': sys.version,
-             'ssl_version': ssl.OPENSSL_VERSION,
-             'psutil_version': psutil.__version__,
-             'processor': proc_type,
-             'node': uname[1],
-             'system': uname[0],
-             'release': uname[2],
-             'version': uname[3]
-           }
-
 def load_data():
     global data, data_dir, multi_server, enable_file, file_name, data_file, file_found, logger
-    os.chdir(data_dir)
     if (enable_file == True):
         if (len(file_name) > 5):
             this_file = data_dir + "/" + file_name
@@ -1047,7 +985,6 @@ def load_data():
                 logger.warning("Could not find serverfile '" + this_file + "'")
                 file_found = 0
     if (multi_server):
-       #print("Running in mode multi");
        logger.info("Load data in multi_server mode")
        count = 0 
        data = {
@@ -1055,16 +992,21 @@ def load_data():
                       ]
               }
 
-       for file in glob.glob("*.json"):
-            f = open(file, "r")
-            data_set = json.loads(f.read())
+       for file in glob.glob(os.path.join(data_dir, "*.json")):
+            if os.path.basename(file) == os.path.basename(proxy_alert_state_file):
+                continue
+            try:
+                with open(file, "r") as f:
+                    data_set = json.loads(f.read())
+            except (OSError, ValueError) as exc:
+                logger.warning(f"Skipping unreadable server file '{file}': {exc}")
+                continue
+            if not isinstance(data_set, dict) or "host" not in data_set:
+                continue
             data["server"].append(data_set)
-            f.close()
             count = count + 1
        proxy_alert_if_needed(data)
     else:
-       #print("Running in single mode");
-       #f = open("monitor_data.json", "r")
        logger.info("Loading single node data.")
        if os.path.isfile(data_file):
            f = open(data_file, "r")
@@ -1073,7 +1015,6 @@ def load_data():
        else:
            print ("DEBUG: No data file found")
            data = {}
-    os.chdir("/opt/almond/www/api")
 
 def load_settings():
     global settings, logger
@@ -1099,7 +1040,10 @@ def set_file_name():
     if json_file is None:
         file_name = ''
     else:
-        file_name = json_file + ".json"
+        # Only plain file names inside data_dir are allowed.
+        file_name = json_file + ".json" if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", json_file) else ''
+        if not file_name:
+            logger.warning("Rejected invalid whichjson value")
 
 def rand_quote(severity):
     ok_quotes = ["I'm ok, thanks for asking!", "I'm all fine, hope you are too!", "I think I never felt better!", "I feel good, I knew that I would", "I feel happy from head to feet"]
@@ -1308,45 +1252,6 @@ def api_get_maintenance_list(showAll=True):
             
     return jsonify(maintenance_list)
 
-#def api_get_maintenance_list(showAll=True):
-#    global multi_server, data, logger
-#    x = 0
-#    logger.info("Running api_get_maintenance_list")
-#    load_data()
-#    if (multi_server):
-#        maintenance_list = []
-#        servers = data['server']
-#        for host in servers:
-#            x = 0
-#            server = {}
-#            maintenance = []
-#            name = host.get('host', {}).get('name')
-#            mon = host['monitoring']
-#            for dictionary in mon:
-#                maint_obj = {'id': x, 'name': dictionary["name"], 'maintenance': dictionary["maintenance"]}
-#                if (showAll):                
-#                    maintenance.append(maint_obj)
-#                else:
-#                    if dictionary["maintenance"] == "true":
-#                        maintenance.append(maint_obj)
-#                x += 1
-#            server = {'server': name, 'status': maintenance}
-#            maintenance_list.append(server)
-#        return jsonify(maintenance_list)
-#    else:
-#        mon = data['monitoring']
-#        maintenance_list = []
-#        for dictionary in mon:
-#            obj = {'id': x,'name': dictionary["name"], 'maintenance': dictionary["maintenance"]}
-#            if (showAll):
-#                maintenance_list.append(obj)
-#            else:
-#                if dictionary["maintenance"] == "true":
-#                    maintenance_list.append(obj)
-#            x += 1
-#        if not (showAll) and not maintenance_list:
-#            return {'maintenance_list':'empty'}
-#    return jsonify(maintenance_list)
 
 def extract_all_checks():
     """
@@ -1380,8 +1285,6 @@ def periodic_otlp_exporter():
             all_checks = extract_all_checks()
             if not all_checks:
                 logger.warning("Periodic exporter: no checks found, retrying...")
-                #time.sleep(otlp_export_interval)
-                #continue
             else:
                 otel_objects = [nagios_to_otel(check, host) for check, host in all_checks]
                 export_otel_data(otel_objects)
@@ -1432,16 +1335,13 @@ def check_wsgi_init():
 def init_wsgi():
     global multi_server, server_list_loaded, server_list, data, wsgi_init
     load_conf()
-    os.chdir(data_dir)
     if multi_server:
         if server_list_loaded == 0:
             set_file_name()
             load_data()
             s_data = data.get("server", [])
-            #print(f"DEBUG s_data: {s_data}", flush=True)
             
             for item in s_data:
-                # print(f"DEBUG item: {item}", flush=True)
                 # Handles both {"host": {"name": "srv1"}} and {"name": "srv1"}
                 if isinstance(item, dict):
                     host_dict = item.get("host", item)
@@ -1452,159 +1352,61 @@ def init_wsgi():
             server_list_loaded = 1
     wsgi_init = True
 
-#def api_search_labels(key, value, server, verbose=False):
-#    global data, multi_server
 #    
-#    results = []
 #
-#    if server is None:
 #        # all servers (or not multimode)
-#        if multi_server:
-#            results = []
-#            for x in data['server']:
-#                server_matches = []
-#                host_name = x['host']['name']
-#                obj = x['monitoring']
-#                for y in obj:
-#                    labels = y.get('labels')
-#                    if not labels or labels == "none" or not isinstance(labels, dict):
-#                        continue
-#                    name = y['name']
-#                    if key is None:
-#                        if value in labels.values():
-#                            server_matches.append(y if verbose else {"name": name, "labels": labels})
-#                    elif value is None:
-#                        if key in labels:
-#                            server_matches.append(y if verbose else {"name": name, "labels": labels})
-#                    else:
-#                        if labels.get(key) == value:
-#                            server_matches.append(y if verbose else {"name": name, "labels": labels})
 #                
-#                if server_matches:    
 #                    results.append({
 #                        "server": host_name,
 #                        "matches": server_matches
 #                    })
 #
-#            if key is None:
 #                response = {
 #                    "value": value,
 #                    "results": results
 #                }
-#            elif value is None:
 #                response = {
 #                    "key": key,
 #                    "results": results
 #                }
-#            else:
 #                response = {
 #                    "keypair": f"{key}={value}",
 #                    "results": results
 #            }
-#            return response
 #
-#        else:
-#            obj = data['monitoring']
-#            for x in obj:
-#                labels = x['labels']
-#                if not labels or labels == "none":
-#                    continue
-#                name = x['name']
-#                if key is None:
-#                    if value in labels.values():
-#                        if verbose:
-#                            results.append(x)
-#                        else:
-#                            results.append({"name":name, "labels":labels})
-#                elif value is None:
-#                    if key in labels:
-#                        if verbose:
-#                            results.append(x)
-#                        else:
-#                            results.append({"name":name, "labels":labels})
-#                else:
-#                    if labels.get(key) == value:
-#                        if verbose:
-#                            results.append(x)
-#                        else:
-#                            results.append({"name":name, "labels":labels})
-#            if key is None:
 #                    response = {
 #                        "value": value,
 #                        "results": results
 #                    }
-#            elif value is None:
 #                    response = {
 #                        "key": key,
 #                        "results": results
 #                    }
-#            else:
 #                    response = {
 #                        "keypair": f"{key}={value}",
 #                        "results": results
 #                    }
-#            return response
-#    else:
-#        if not multi_server:
 #            results = {
 #                "server": server,
 #                "return_code": 2,
 #                "message": "As proxy is not activated, the server variable is not used. Run command without server variable for local output."
 #            }
-#            return results
 #        # get server
-#        requested_server = server
-#        for x in data['server']:
-#            this_server = x['host']['name']
-#            server = []
-#            if (this_server == requested_server) or (requested_server == 'all'):
-#                server_found = 1
 #                s_name = {
 #                    'name': this_server
 #                    }
-#                server.append(s_name)
-#                obj = x['monitoring']
-#                for y in obj:
-#                    labels = y['labels']
-#                    if not labels or labels == "none":
-#                        continue
-#                    name = y['name']
-#                    if key is None:
-#                        if value in labels.values():
-#                            if verbose:
-#                                server.append(y)
-#                            else:
-#                                server.append({"name":name, "labels":labels})
-#                    elif value is None:
-#                        if key in labels:
-#                            if verbose:
-#                                server.append(y)
-#                            else:
-#                                server.append({"name":name, "labels":labels})
-#                    else:
-#                        if labels.get(key) == value:
-#                            if verbose:
-#                                server.append(y)
-#                            else:
-#                                server.append({"name":name, "labels":labels})
-#                results.append(server)
-#        if key is None:
 #            response = {
 #                "value": value,
 #                "results": results
 #            }
-#        elif value is None:
 #            response = {
 #                "key": key,
 #                "results": results
 #            }
-#        else:
 #            response = {
 #                "keypair": f"{key}={value}",
 #                "results": results
 #            }
-#        return response
-#    return
 
 def api_search_labels(key, value, server, verbose=False):
     global data, multi_server
@@ -1852,8 +1654,7 @@ def receive_archive():
 
         return jsonify({
             "status": "ok",
-            "hostname": safe_hostname,
-            "extracted_to": archive_dir
+            "hostname": safe_hostname
         }), 201
 
     except tarfile.TarError as e:
@@ -1879,7 +1680,7 @@ def home():
 
     # If used with WSIG, like Gunicorn we need to load conf again
     load_conf()
-    full_filename = '/static/howru.png'
+    full_filename = '/static/howru_logo.png'
     almond_image = '/static/almond_small.png'
     if not enable_gui:
         return render_template("403.html")
@@ -1889,7 +1690,6 @@ def home():
         return api_show_metrics()
     if (start_page == 'admin'):
         return redirect("/almond/admin") 
-    os.chdir(data_dir)
     if (multi_server):
         if (server_list_loaded == 0):
             set_file_name()
@@ -1916,7 +1716,6 @@ def home():
         else:
             logger.info("No HTML GUI is enabled.")
             return "No GUI enabled"
-    os.chdir('/opt/almond/www/api')
 
 @app.route("/login")
 def login():
@@ -2032,7 +1831,7 @@ def documentation():
  
 @app.route('/pluginSearch', methods=['GET'])
 def search_plugin():
-    full_filename = '/static/howru.png'
+    full_filename = '/static/howru_logo.png'
     if not enable_gui:
         return render_template("403.html")
     if (multi_server):
@@ -2141,7 +1940,6 @@ def api_monitoring(response = True):
                                                "current_value": number,
                                                "unit": unit
                                            })
-                                           #print(json.dumps(parsed, indent=2))
                                    return jsonify(parsed)
                                else:
                                    try:
@@ -2602,12 +2400,13 @@ def api_howareyou(response=True):
 def api_old_howareyou():
     if ('server' in request.args):
         servername = request.args['server']
-        return_redirect(url_for('api_howareyou', server=servername))
+        return redirect(url_for('api_howareyou', server=servername))
     else:
         return redirect(url_for('api_howareyou'))
 
 @app.route('/api/oks', methods=['GET'])
 @app.route('/api/ok', methods=['GET'])
+@app.route('/howru/api/oks', methods=['GET'])
 @app.route('/howru/api/ok', methods=['GET'])
 @app.route('/api/v1/oks', methods=['GET'])
 @app.route('/api/v1/ok', methods=['GET'])
@@ -2977,7 +2776,6 @@ def api_show_plugin(search=0, id=-1):
                 output = []
                 if 'find' in request.args:
                     search_str = request.args['find']
-                    #return (deep_seach(data, search_str))
                     for x in data['server']:
                         host = x.get('host')
                         if not host:
@@ -3088,16 +2886,9 @@ def api_show_plugin(search=0, id=-1):
                             results.append({**i, "server": this_server})
                             break
                     id_count += 1
-        #for x in data['server']:
-        #    this_server = x['host']['name']
-        #    if (this_server == server) or (server == 'all'):
-        #        server_found = 1
         #        s_name = {
         #            'name': this_server
         #            }
-        #        results.append(s_name)
-        #        if (not name and not index_name and id < 0):
-        #            do_start = False
         #            info = [
         #                { 'returnCode' :'2',
         #                    'monitoring':
@@ -3105,22 +2896,11 @@ def api_show_plugin(search=0, id=-1):
         #                    }
         #                }
         #            ]
-        #            results.append(info)
-        #            return jsonify(results)
-        #        monitor_obj = x['monitoring']
-        #        for i in monitor_obj:
-        #            if (search == 0):
-        #                if ((id_count == id) or (name and name == i['pluginName']) or (index_name and index_name == i['name'])):
-        #                    results.append(i)
-        #                    break
-        #            else:
         #                if ((id_count == id) or
         #                    (name and name.lower() in i.get('name', '').lower()) or
         #                    (name and name.lower() in i.get('pluginName', '').lower()) or
         #                    (index_name and index_name.lower() in i.get('name', '').lower())):
         #
-        #                    results.append(i)
-        #            id_count = id_count + 1
         if (server_found == 0):
             s_j = "server_search: " + server
             results.append(s_j)
@@ -3266,14 +3046,13 @@ def api_count_servers():
 
     check_wsgi_init()
     logger.info("Running api_count_servers")
-    os.chdir(data_dir)
     if (multi_server):
        count = 0
-       for file in glob.glob("*.json"):
-            count = count + 1
+       for file in glob.glob(os.path.join(data_dir, "*.json")):
+            if os.path.basename(file) != os.path.basename(proxy_alert_state_file):
+                count = count + 1
     else:
         count = 1
-    os.chdir("/opt/almond/www/api")
     return { 'servercount' : count }
 
 @app.route('/api/listservers', methods=['GET'])
@@ -3500,7 +3279,6 @@ def api_show_settings():
     load_settings()
     logger.info("Running api_show_settings")
     results = []
-    #results = settings
     for s in settings:
         if (s[0] != '#'):
             s_arr = s.split(';')
@@ -3528,7 +3306,6 @@ def api_show_scheduler_settings():
     load_scheduler_settings()
     results = []
 
-    #results = settings
     for s in settings:
         s.rstrip()
         s_arr = s.split('=')
@@ -3560,7 +3337,7 @@ def api_show_metric_lists():
             path = os.path.realpath(os.path.join(base, name))
             if os.path.commonpath([base, path]) == base and os.path.isfile(path):
                 metrics_list.append('Current metrics' if name == full_metrics_file_name else name)
-    return render_template('metrics.html', user_image='/static/howru.png', metrics_list=metrics_list)
+    return render_template('metrics.html', user_image='/static/howru_logo.png', metrics_list=metrics_list)
 
 
 @app.route('/howru/show_metrics', methods=['GET'])
@@ -3601,7 +3378,7 @@ def proxy_view_metrics(file_name):
     actual_name, _ = _resolve_public_metric(file_name)
     is_monitor = actual_name.endswith(full_metrics_file_name)
     return render_template(
-        'metrics_an.html', file=file_name, user_image='/static/howru.png',
+        'metrics_an.html', file=file_name, user_image='/static/howru_logo.png',
         is_monitor=is_monitor, metrics_public=True,
         metrics_data_url=url_for('proxy_get_metrics', file_name=actual_name),
         metrics_back_url=url_for('api_show_metric_lists', host=request.args.get('host')),
@@ -3639,7 +3416,7 @@ def api_show_status():
         return render_template("index_w.html", user_image = almond_image)
     this_data = api_howareyou(False)
     full_filename = '/static/howru_logo.png'
-    image_icon = '/static/green.png'
+    image_icon = '/static/green-transparent.webp'
 
     if not enable_gui:
         return render_template("403.html")
@@ -3650,7 +3427,7 @@ def api_show_status():
         error_count = 0
         green_percentage = 0
         red_percentage = 0
-        icons = ['/static/green.png', '/static/yellow.png', '/static/red.png']
+        icons = ['/static/green-transparent.webp', '/static/yellow-transparent.webp', '/static/red-transparent.webp']
         server_data = this_data['server']
         for server in server_data:
             err_checks = server[0]['monitor_results']['warning'] + server[0]['monitor_results']['critical'] + server[0]['monitor_results']['unknown']
@@ -3673,11 +3450,11 @@ def api_show_status():
         hostname = socket.getfqdn()
         ret_code = this_data[0]['return_code']
         if (ret_code == 2):
-            image_icon = '/static/red.png'
+            image_icon = '/static/red-transparent.webp'
         elif (ret_code == 1):
-            image_icon = '/static/yellow.png'
+            image_icon = '/static/yellow-transparent.webp'
         else:
-            image_icon = '/static/green.png'
+            image_icon = '/static/green-transparent.webp'
         mon_res = this_data[0]['monitor_results']
         num_of_ok = mon_res['ok']
         num_of_warnings = mon_res['warning']
@@ -3725,7 +3502,7 @@ def api_show_details():
 
         if not monitoring:
             logger.warning(f"No monitoring data found for server '{server}'")
-            return f"No monitoring data found for server: {server}", 444
+            return f"No monitoring data found for server: {html.escape(server)}", 404
 
         logger.info("Rendering details template.")
         return render_template("details.html", user_image=full_filename, server=server, monitoring=monitoring)
@@ -3737,41 +3514,12 @@ def api_show_details():
         monitoring = this_data.get('monitoring', [])
         
         return render_template("details.html", user_image=full_filename, server=hostname, monitoring=monitoring)
-#@app.route('/monitoring/details', methods=['GET', 'POST'])
-#@app.route('/howru/monitoring/details', methods=['GET', 'POST'])
-#def api_show_details():
-#    global multi_server
-#    global logger
-#    this_data = api_json(False)
-#    full_filename = '/static/howru_logo.png'
 #
-#    if not enable_gui:
-#        return render_template("403.html")
 #    
-#    if (multi_server):
-#        monitoring = []
-#        server = request.args['name']
-#        monitoring_data = this_data['server']
-#        for obj in monitoring_data:
-#            logger.info("Object hostname is: " + obj['host']['name'])
 #            #print (obj['host']['name'])
-#            if (obj['host']['name'] == server):
 #                #print ("Found server: " + server)
-#                logger.info("Found server '" + server + "'")
 #                #print (obj['monitoring'])
-#                monitoring = obj['monitoring']
 #                #print ("Monitoring is of type:", type(monitoring))
-#                logger.debug(f"Monitoring is of type: {type(monitoring)}")
-#                break
-#        if len(monitoring) == 0:
-#            logger.warning("No monitoring data found for server '" + server + "'")  
-#            return "No monitoring data found for server: " + server
-#        logger.info("Rendering details template.")
-#        return render_template("details.html", user_image=full_filename, server=server, monitoring=monitoring)
-#    else:
-#        hostname = this_data['host']['name']
-#        monitoring = this_data['monitoring']
-#        return render_template("details.html", user_image=full_filename, server=hostname, monitoring=monitoring)
 #
 
 @app.route('/howru/monitoring/tags', methods=['GET', 'POST'])
@@ -3824,11 +3572,9 @@ def api_show_tags():
                     if (tag_value):
                         if labels.get(tag_name) == tag_value:
                             label_match = True
-                            #matching_monitors.append(monitor)
                     else:
                         if tag_name in labels:
                             label_match = True
-                            #matching_monitors.append(monitor)
                 if label_match:
                     if state_code != 1972:
                         plugin_status = monitor.get("pluginStatusCode")
@@ -3865,45 +3611,13 @@ def api_show_tags():
         }
         return jsonify(response)
 
-#@app.route('/monitoring/graph', methods=['GET', 'POST'])
-#@app.route('/howru/monitoring/graph', methods=['GET', 'POST'])
-#def api_show_graph():
-#    global logger
-#    logger.info("Running api_show_graph")
-#    full_filename = '/static/howru.png'
-#    current_plot = "check_memory"
-#    x_axis =[10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
-#    data = [22.35, 21.15, 35.42, 88.12, 27.95, 28.35, 42, 75.33, 93.12, 25.87]
-#    plt.plot(x_axis, data)
-#    plt.title('Memory usage')
-#    plt.xlabel('Memory percentage')
-#    plt.ylabel('Memory used')
-#    plt.savefig('static/charts/chart.png')
-#    return render_template("graph.html", user_image = full_filename, name="Memory usage", url="/static/charts/chart.png")
 
-#@app.route('/howru/dashboard', methods=['GET'])
-#@app.route('/howru/monitoring/dashboard', methods=['GET'])
-#def dashboard():
-#    global data
-#    global multi_server
 #
-#    load_data()
 #    
 #    # Explicitly trigger alert check on dashboard update event (every ~60 seconds)
 #    # This ensures alerts are sent even if other API endpoints aren't being polled
-#    if multi_server:
-#        proxy_alert_if_needed(data)
     
-#    if not multi_server:
 #        #load_data()
-#        return render_template("dashboard.html", data=data)
-#    else:
-#        servername = request.args.get("name")
-#        for x in data['server']:
-#            this_name = x['host']['name']
-#            if servername == this_name:
-#                return render_template("dashboard.html", data=x)
-#        return "403: No server found"
 
 @app.route('/howru/dashboard', methods=['GET'])
 @app.route('/howru/monitoring/dashboard', methods=['GET'])
@@ -3945,136 +3659,155 @@ def api_prometheus_export():
     else:
         file_name = metrics_dir + '/' + full_metrics_file_name
         current_metrics_files.append(file_name)
-    #print (current_metrics_files)
     for file_name in current_metrics_files:
-        #print (file_name)
         logger.info("Generating metrics from file '" + file_name + "'")
-        if os.path.isfile(file_name):
-            with open(file_name) as f:
-                return_list = f.readlines()
-                f.close()
-                #print (return_list)
-            if enable_scraper:
-                ret_val = []
-                for line in return_list:
-                    line = line.strip()
-                    last_char = line[len(line)-1]
-                    if (last_char == '%'):
-                        line = line[:-1]
-                        last_char = line[len(line)-1]
-                    if (line.find('(') !=  -1):
-                        line = line.replace("(", "_")
-                        line = line.replace(")", "")
-                    while (last_char.isalpha()):
-                        line = line[:-1]
-                        last_char = line[len(line)-1]
-                    # Check if a time thing
-                    time_thing = line[-8:].strip()
-                    if (time_thing.find(':') != -1):
-                        time_in_secs = 0
-                        time_vals = time_thing.split(':')
+        if not os.path.isfile(file_name):
+            continue
+        with open(file_name) as f:
+            return_list = f.readlines()
+        if enable_scraper:
+            ret_val = []
+            for line in return_list:
+                line = line.strip()
+                if not line or line.startswith('#'):
+                    ret_val.append(line + '\n')
+                    continue
+                if line.endswith('%'):
+                    line = line[:-1]
+                if (line.find('(') !=  -1):
+                    line = line.replace("(", "_")
+                    line = line.replace(")", "")
+                while line and line[-1].isalpha():
+                    line = line[:-1]
+                # Check if a time thing
+                time_thing = line[-8:].strip()
+                if (time_thing.find(':') != -1):
+                    time_vals = time_thing.split(':')
+                    try:
                         time_in_secs = int(time_vals[0])*3600 + int(time_vals[1])*60 + int(time_vals[2])
                         line = line[:-8] + ' ' + str(time_in_secs)
-                    line = line + '\n'
-                    ret_val.append(line)
-                #print (ret_val)
-                return_list = ret_val.copy()
+                    except (ValueError, IndexError):
+                        logger.warning("Could not convert time value in metrics line")
+                line = line + '\n'
+                ret_val.append(line)
+            return_list = ret_val
         ret_list.extend(return_list)
-    #response = app.response_class(response=ret_list, status=200, mimetype='application/txt')
     response = app.response_class(response=ret_list, status=200, headers={'Content-Type': 'text/plain; version=0.0.4; charset=utf-8'})
     return response
     # only in prometheus mode -> return metrics file
     return redirect(url_for('api_show_metric_lists'))
 
-#@app.route('/howru/monitoring/graph', methods=['GET'])
-#def get_graph():
-#    x = [1,2,3]
 #    # corresponding y axis values
-#    y = [2,4,1]
 #
 #    # plotting the points 
-#    plt.plot(x, y)
 #
 #    # naming the x axis
-#    plt.xlabel('x - axis')
 #    # naming the y axis
-#    plt.ylabel('y - axis')
 #
 #    # giving a title to my graph
-#    plt.title('My first graph!')
 #
 #    # function to show the plot
 #    #return(plt.show())
-#    fig = Figure()
-#    ax = fig.subplots()
-#    ax.plot([1, 2])
 #    # Save it to a temporary buffer.
-#    buf = BytesIO()
 #    #fig.savefig(buf, format="png")
-#    plt.savefig(buf, format="png")
 #    #  plt.savefig('/static/images/new_plot2.png')
-#    return render_template('graph.html', name='new_plot', url='/static/images/new_plot.png')
 #    # Embed the result in the html output.
 #    #data = base64.b64encode(buf.getbuffer()).decode("ascii")
 #    #return f"<img src='data:image/png;base64,{data}'/>"
+
+receive_token_warned = False
+
+def receive_authorized():
+    """POST /receive requires the shared push token when one is configured."""
+    global receive_token_warned
+    if not receive_token:
+        if not receive_token_warned:
+            logger.warning("api.receiveToken is not set. /receive accepts pushes from any allowed host.")
+            receive_token_warned = True
+        return True
+    supplied = request.headers.get("X-Almond-Token", "")
+    authorization = request.headers.get("Authorization", "")
+    if authorization.lower().startswith("bearer "):
+        supplied = authorization[7:].strip()
+    return hmac.compare_digest(supplied.encode("utf-8"), receive_token.encode("utf-8"))
 
 @app.route("/receive", methods=["POST"])
 def receive():
     global multi_server, multi_metrics
     datatype = "text"
-    
+
     if not (multi_server or multi_metrics):
         abort(404, description="Service is not a proxy")
+
+    if not receive_authorized():
+        logger.warning("Rejected /receive request without a valid token")
+        abort(401, description="Invalid or missing token")
 
     ctype = request.mimetype
 
     if ctype in ("application/gzip", "application/x-gzip"):
         return receive_archive()
 
-    # Optional: require JSON content-type
     ctype = request.headers.get("Content-Type", "")
-    if "application/json" not in ctype:
-        # allow other content types if you prefer; otherwise reject
-        if "text/plain" not in ctype:
-            logger.warning("Received got payload with incorrect headers")
-            abort(415, description="Expected application/json")
-    else:
+    if "application/json" in ctype:
         datatype = "json"
-    meta_bytes = request.stream.read(MAX_META_READ)
-    
-    if datatype == "json":
-    	try:
-        	meta_json = json.loads(meta_bytes)
-    	except Exception:
-        	abort(400, description="Invalid JSON in first chunk")
-    
-    	hostname = (
-        	meta_json.get("host", {}).get("name")
-        	or "unknown-host"
-    	)
-    	logger.info(f"Received payload from '{hostname}'")
-    else:
-        meta_string = meta_bytes.decode('utf-8', errors='ignore')
-        match = re.search(r'hostname="([^"]+)"', meta_string)
-        if match:
-            hostname = match.group(1)
-        else:
-            hostname = "unknown-host"
-        logger.info(f"Received payload from '{hostname}'")
-    # Stream request body to a file to avoid large memory usage
-    out_path = make_filename(hostname, datatype)
-    try:
-        with open(out_path, "wb") as f:
-            # request.stream is a file-like object (werkzeug)
-            f.write(meta_bytes)
-            shutil.copyfileobj(request.stream, f) 
-            #shutil.copyfileobj(request.stream, f)
-    except Exception as e:
-        logger.warning("Failed to write payload")
-        abort(500, description=str(e))
+    elif "text/plain" not in ctype:
+        logger.warning("Received got payload with incorrect headers")
+        abort(415, description="Expected application/json")
 
-    # Optionally parse/validate JSON here (e.g., json.load) if small enough
-    return jsonify({"status": "ok", "saved": out_path}), 201
+    if request.content_length is not None and request.content_length > MAX_RECEIVE_SIZE:
+        abort(413, description="Payload too large")
+
+    target_dir = data_dir if datatype == "json" else metrics_dir
+    os.makedirs(target_dir, exist_ok=True)
+    tmp_path = None
+    try:
+        # The payload is stored next to its destination and moved into place when complete.
+        with tempfile.NamedTemporaryFile(mode="wb", dir=target_dir, prefix=".receive-",
+                                         suffix=".part", delete=False) as tmp:
+            tmp_path = tmp.name
+            received = 0
+            while True:
+                chunk = request.stream.read(65536)
+                if not chunk:
+                    break
+                received += len(chunk)
+                if received > MAX_RECEIVE_SIZE:
+                    abort(413, description="Payload too large")
+                tmp.write(chunk)
+
+        hostname = "unknown-host"
+        if datatype == "json":
+            try:
+                with open(tmp_path, "r", encoding="utf-8") as payload:
+                    meta_json = json.load(payload)
+            except (ValueError, UnicodeError):
+                abort(400, description="Invalid JSON")
+            if not isinstance(meta_json, dict):
+                abort(400, description="Invalid JSON")
+            host = meta_json.get("host")
+            if isinstance(host, dict) and isinstance(host.get("name"), str):
+                hostname = host["name"]
+        else:
+            with open(tmp_path, "rb") as payload:
+                meta_string = payload.read(MAX_META_READ).decode("utf-8", errors="ignore")
+            match = re.search(r'hostname="([^"]+)"', meta_string)
+            if match:
+                hostname = match.group(1)
+        logger.info(f"Received payload from '{hostname}'")
+
+        out_path = make_filename(hostname, datatype)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, out_path)
+        tmp_path = None
+    except OSError:
+        logger.exception("Failed to write payload")
+        abort(500, description="Failed to store payload")
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+    return jsonify({"status": "ok", "saved": os.path.basename(out_path)}), 201
 
 @app.route('/get-file/<path:path>', methods=['GET'])
 def get_files(path):
@@ -4095,48 +3828,13 @@ def api_show_alias(Alias):
     if Alias in valid_aliases:
         logger.info("Collect data for alias '" + Alias + "'")
         this_id = valid_aliases.index(Alias)
-        #return redirect(url_for('api_show_plugin', id=this_id))
         return api_show_plugin(0, id=this_id)
     else:
         logger.warning("Asked to collect data from unknown alias '" + Alias + "'")
         err_res = {"howru-version":current_version, "alias": Alias, "result":"Unknown api call. Call or alias does not exists."}
         return jsonify(err_res)
 
-#def create_app():
-#    global logger
-#    global current_version
-#    global sleep_time
-#    global enable_mods
-#    global app_started
-#    global admin_auth_type
 #
-#    app = Flask(__name__)
-#    app.secret_key = 'BAD_SECRET_KEY'
-#    app.register_blueprint(admin_page)
-#    app.register_blueprint(auth_blueprint)
-#    logging.basicConfig(filename='/var/log/almond/howru.log', filemode='a', format='%(asctime)s | %(levelname)s: %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
-#    logger = logging.getLogger()
-#    logger.setLevel(logging.DEBUG)
-#    handler = logging.FileHandler('/var/log/almond/howru.log')
-#    formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-#    handler.setFormatter(formatter)
-#    app.logger.addHandler(handler)
-#    app.logger.setLevel(logging.DEBUG)
-#    app.logger.info('Starting howru api (version:' + current_version + ')')
-#    use_port = load_conf()
-#    app.logger.info("Configuration read.")
-#    app.config['AUTH_TYPE'] = admin_auth_type
-#    if is_container:
-#        app.config['IS_CONTAINER'] = 'true'
-#    else:
-#        app.config['IS_CONTAINER'] = 'false'
-#    if persistant_2fa:
-#        app.config['AUTH2FA_P'] = 'true'
-#    else:
-#        app.config['AUTH2FA_P'] = 'false'
-#    use_ssl = useCertificate()
-#    context = getCertificates()
-#    return app
 
 def main():
     global logger
@@ -4223,10 +3921,7 @@ def main():
 
 if run_with_wsgi:
     if __name__ == "__main__":
-        #use_port = load_conf()
-        #app.run('0.0.0.0', port=use_port)
         app.run('0.0.0.0', port=80)
-    #create_app().run(host="0.0.0.0", port=80)
 else:
     if __name__ == '__main__':
         main()

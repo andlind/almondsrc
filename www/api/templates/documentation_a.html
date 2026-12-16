@@ -106,6 +106,8 @@
                 <tr><td>almond.pushInterval=</td><td>60</td><td>Interval in seconds on how often Almond will push data and/or metrics to a HowRU proxy receiver.</td></tr>
                 <tr><td>almond.pushPort=</td><td>-</td><td>Port used by the HowRU proxy receiver if using Almond push functions.</td></tr>
                 <tr><td>almond.pushUrl=</td><td>-</td><td>Url to HowRU proxy receiver if using <i>api.usePush</i> and/or <i>api.usePushMetrics</i>.</td></tr>
+                <tr><td>almond.pushToken=</td><td>-</td><td>Shared secret sent as <i>X-Almond-Token</i> when pushing to a HowRU proxy. It must match <i>api.receiveToken</i> on the proxy.</td></tr>
+                <tr><td>almond.clientCA=</td><td>-</td><td>With <i>almond.useSSL=true</i>, clients must present a certificate signed by this CA. Without it, client certificates are not requested.</td></tr>
                 <tr><td>almond.saveInventory=</td><td>true</td><td>If set to <i>true</i> Almond will save hardware inventory to a file and keep track on hardware changes. You need to specify the inventory file in:<br>
                 <i>almond.inventoryFileName</i>..</td></tr>
 	        <tr><td>almond.standalone=</td><td>false</td><td>Changing this to true will make Almond run in standalone mode.<br>This means it will no longer export files to Howru.</td></tr>
@@ -142,8 +144,9 @@
                 <tr><td>api.multiServer=</td><td>false</td><td>Changing the value to 1 will allow the api to read output from multiple servers. Older entry for <i>api.isProxy</i>.</td></tr>
                 <tr><td>api.otelExportInterval=</td><td>60</td><td>If HowRU OTEL exporter is enabled and you are using <i>api.enablePeriodicOtelExport</i> this value will tell the interval in seconds when the exporter should send data to the receiving otel collector endpoint.</td></tr>
                 <tr><td>api.otlpEndpoint==</td><td>-</td><td>If enabling the <i>api.enableOtelExport</i> thos entry will give the address to the receiving otel collector endpoint, as for an example <i>http://localhost:4318</i>.</td></tr>
-                <tr><td>api.persistant2fa=</td><td>false</td><td>Changing the value to <i>true</i> will allow HowRU to persistantly store Auth2FA keys.</td></tr>
+                <tr><td>api.persistent2fa=</td><td>false</td><td>Changing the value to <i>true</i> will allow HowRU to persistantly store Auth2FA keys.</td></tr>
                 <tr><td>api.proxyCleanerSeconds=</td><td>320</td><td>If HowRU is used as a proxy and you enable <i>api.enableProxyCleaner</i> this entry tell the seconds how long a data file can live if not updated. Files not updated in the timeframe given in this configuration entry will be removed.</td></tr>
+                <tr><td>api.receiveToken=</td><td>-</td><td>If HowRU runs as a proxy, <i>POST /receive</i> requires this token in the <i>X-Almond-Token</i> header (or as a Bearer token). The environment variable <i>HOWRU_RECEIVE_TOKEN</i> takes precedence.</td></tr>
                 <tr><td>api.showDashboard=</td><td>on</td><td>Will show dashboard rather than list of servers in the HowRU monitoring status web page. If set to off or false, list will be shown in stead of dashboard./td></tr>
 		<tr><td>api.sslCertificate=</td><td>/opt/almond/www/api/ssl/cert.pem</td><td>The path to your SSL certificate. The default value is just an example.</td></tr>
                 <tr><td>api.sslKey=</td><td>/opt/almond/www/api/ssl/key.pem</td><td>The path to your SSL key used with the certificate. The default value is just an example.</td></tr>
@@ -178,6 +181,7 @@
 		<tr><td>scheduler.enableKafkaExport=</td><td>0</td><td>Changing the value to 1 will make Almond start its Kafka producer.<br>The producer will not start if not all Kafka settings are correct..</td></tr>
                 <tr><td>scheduler.enableKafkaId=</td><td>0</td><td>Changing the value to 1 will make Almond Kafka producer add id as extra metadata to content. Works together with <i>scheduler.kafkaStartId</i>.</td></tr>
 		<tr><td>scheduler.enableKafkaSSL=</td><td>0</td><td>Changing this value to 1 will force Almond to connect to Kafka with SSL.</td></tr>
+		<tr><td>scheduler.kafkaSSLVerify=</td><td>true</td><td>Set to false to skip verification of the Kafka broker certificate when <i>scheduler.enableKafkaSSL</i> is used. Not recommended.</td></tr>
 		<tr><td>scheduler.enableKafkaTag=</td><td>0</td><td>If set to 1 you can add an additional tag to the message Almond is producing to a Kafka topic.</td></tr>
 		<tr><td>scheduler.format=</td><td>json</td><td>Format of output. The default is <i>json</i>, other possible formats are <i>metrics</i> and the combination of the two <i>jsonmetrics</i><br>You can also use <i>prometheus</i> style metrics.</td></tr>
 		<tr><td>scheduler.gardenerRunInterval=</td><td>43200</td><td>This parameter tell Almond how often it should run the gardener script. The default value will make it run every 12 houers.</td></tr>

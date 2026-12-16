@@ -7,8 +7,8 @@
 # In almond.conf you can add the line
 # data.howru_export_file=<filename> to specify the name of the file.
 # the following line in the configuration file
-# api.howru_export_interval=30
 # will give the export interval in seconds
+# api.howru_export_interval=30
 #
 # Author Andreas Lindell <andreas.lindell@almondmonitor.com>
 #
@@ -50,7 +50,6 @@ def export_howru_metrics_file():
     crl.perform()
     crl.close()
     get_body = b_obj.getvalue()
-    #print ('Output of GET request:\n%s' % get_body.decode('utf-8'))
     with open(file_name, "wb") as f:
         f.write(get_body)
 

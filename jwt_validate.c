@@ -15,7 +15,7 @@
 
 #include "logger.h"
 
-enum iam_provider { IAM_KEYCLOAK, IAM_ENTRA, IAM_INVALID };
+enum iam_provider { IAM_KEYCLOAK, IAM_ENTRA, IAM_OKTA, IAM_AUTH0, IAM_INVALID };
 
 static enum iam_provider configured_provider = IAM_KEYCLOAK;
 static char *configured_scope;
@@ -43,6 +43,10 @@ void process_iam_provider(ConfVal value)
         configured_provider = IAM_KEYCLOAK;
     else if (value.strval && strcmp(value.strval, "entra") == 0)
         configured_provider = IAM_ENTRA;
+    else if (value.strval && strcmp(value.strval, "okta") == 0)
+        configured_provider = IAM_OKTA;
+    else if (value.strval && strcmp(value.strval, "auth0") == 0)
+        configured_provider = IAM_AUTH0;
     else
         configured_provider = IAM_INVALID;
 }
@@ -123,6 +127,11 @@ void jwt_initialize(void)
         writeLog("IAM disabled: configure the required scope or accepted roles for the provider.", LOG_ERROR, 1);
         return;
     }
+    if ((configured_provider == IAM_OKTA || configured_provider == IAM_AUTH0) &&
+        !configured_scope) {
+        writeLog("IAM disabled: Okta and Auth0 require almond.iamRequiredScope.", LOG_ERROR, 1);
+        return;
+    }
 
     policy.provider = configured_provider;
     policy.require_roles = enableIamRoles;
@@ -189,18 +198,25 @@ static bool equals(json_object *value, const char *expected)
     return string && strcmp(string, expected) == 0;
 }
 
-static bool allowed_audience(json_object *audience)
+static bool string_array_contains(json_object *values, const char *expected)
 {
-    if (!json_object_is_type(audience, json_type_array))
-        return equals(audience, policy.audience);
+    if (!expected || !json_object_is_type(values, json_type_array))
+        return false;
     bool matched = false;
-    for (size_t i = 0; i < json_object_array_length(audience); ++i) {
-        const char *value = claim_string(json_object_array_get_idx(audience, i));
+    for (size_t i = 0; i < json_object_array_length(values); ++i) {
+        const char *value = claim_string(json_object_array_get_idx(values, i));
         if (!value || !*value)
             return false;
-        matched |= strcmp(value, policy.audience) == 0;
+        matched |= strcmp(value, expected) == 0;
     }
     return matched;
+}
+
+static bool allowed_audience(json_object *audience)
+{
+    return json_object_is_type(audience, json_type_array)
+        ? string_array_contains(audience, policy.audience)
+        : equals(audience, policy.audience);
 }
 
 static bool numeric_date(json_object *value, double *seconds)
@@ -265,6 +281,11 @@ static bool allowed_scope(const char *scopes)
 
 static bool allowed_permissions(json_object *claims)
 {
+    if (policy.provider == IAM_OKTA)
+        return string_array_contains(member(claims, "scp"), policy.scope);
+    if (policy.provider == IAM_AUTH0)
+        return allowed_scope(claim_string(member(claims, "scope")));
+
     if (policy.provider == IAM_ENTRA) {
         json_object *scopes = NULL;
         if (json_object_object_get_ex(claims, "scp", &scopes))
