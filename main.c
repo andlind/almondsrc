@@ -2,7 +2,7 @@
 #define _XOPEN_SOURCE 700
 #define _DEFAULT_SOURCE
 #ifndef VERSION
-#define VERSION "26.4.1"
+#define VERSION "26.4.2"
 #endif
 #include "config.h"
 #include <stdio.h>
@@ -50,6 +50,7 @@
 #include "api.h"
 #include "kafkaapi.h"
 #include "main.h"
+#include "daemon_support.h"
 #include "jwt_validate.h"
 #include "prometheus_metrics.h"
 #include "api_audit.h"
@@ -71,14 +72,6 @@
 #define KAFKA_EXPORT_ID 20
 #define KAFKA_EXPORT_IDTAG 30
 #define TIME_BUF_LEN 80
-/*#define CMD_BUF_SIZE      1024
-#define LINE_BUF_SIZE     1024
-#define TIMESTAMP_SIZE     64*/
-/*#if defined(_BSD_SOURCE) || defined(_SVID_SOURCE) || defined(_XOPEN_SOURCE)
-#define HAS_BIRTHTIME 1
-#else
-#define HAS_BIRTHTIME 0
-#endif*/
 
 enum shutdown_reason {
     SR_NORMAL,
@@ -121,10 +114,11 @@ char* gardenerRetString = NULL;
 char* pluginCommand = NULL;
 char* pluginReturnString = NULL;
 char* push_url = NULL;
+char push_token[256] = "";
 char* storeName = NULL;
-//char* client_message = NULL;
 char* almondCertificate = NULL;
 char* almondKey = NULL;
+char* almondClientCA = NULL;
 char* schemaRegistryUrl = NULL;
 char* kafkaConfigFile = NULL;
 char *iam_public_key_file = NULL;
@@ -137,14 +131,11 @@ PluginItem **g_plugins   = NULL;
 PluginItem *g_plugin_map   = NULL;
 PluginItem *update_g_plugins = NULL;
 Scheduler *scheduler = NULL;
-// `address` declared earlier; avoid duplicate definition here
-// struct sockaddr_in address;
 SSL_CTX *ctx;
 SSL *ssl;
 int initSleep;
 int updateInterval;
 int push_interval = 120;
-int push_interval_cnt = 0;
 int hosts_allowed_count = 0;
 int iam_roles_count = 0;
 bool allowAllHosts = true;
@@ -168,6 +159,7 @@ bool enableIamAud = false;
 bool enableIamRoles = false;
 bool enableKafkaExport = false;
 bool enableKafkaSSL = false;
+bool kafkaSSLVerify = true;
 bool enableKafkaTag = false;
 bool enableKafkaId = false;
 bool kafkaAvro = false;
@@ -268,17 +260,6 @@ int shutdown_phase = 0;
 struct json_object *plugin_labels = NULL;
 volatile sig_atomic_t is_stopping = 0;
 volatile sig_atomic_t shutdown_reason = SR_NORMAL;
-static volatile sig_atomic_t already_exiting = 0;
-/* A shutdown request during startup must not tear down partially initialized state. */
-static volatile sig_atomic_t shutdown_requested = 0;
-static volatile sig_atomic_t initialization_complete = 0;
-/* SIGINT/SIGTERM are handled synchronously by a dedicated sigwait thread.
- * Both signals are blocked before init_system creates any worker threads. */
-static pthread_t shutdown_signal_waiter;
-static volatile sig_atomic_t shutdown_signal_waiter_received = 0;
-//pthread_mutex_t file_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pid_t plugin_pid_set[MAX_PLUGINS];
-static pthread_mutex_t plugin_set_mtx = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t file_opened = PTHREAD_COND_INITIALIZER;
 pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
 /* Acquire the cycle mutex before mtx when both are needed. */
@@ -287,7 +268,7 @@ static pthread_cond_t plugin_workers_idle = PTHREAD_COND_INITIALIZER;
 static unsigned int plugin_workers;
 static time_t observed_plugin_file_time;
 static void publish_plugin_results(void);
-int checkApiCmds(void);
+static int checkApiCmds(void);
 int checkPluginFileStat(const char *path, time_t oldMTime, int set);
 pthread_mutex_t update_mtx = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t hostname_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -297,12 +278,10 @@ int isConstantsEnabled();
 int getConstants();
 void initNewPlugin(int index);
 void initScheduler(int, int, bool);
-void runPluginCommand(int, char*);
-//void runPlugin(int, int);
+static void runPluginCommand(int id, const char *command);
 void runPluginArgs(int, int, int);
 void executeGardener();
 int initTimeScheduler(bool);
-void sig_handler(int);
 void process_almond_api(ConfVal);
 void process_almond_port(ConfVal);
 void process_almond_standalone(ConfVal);
@@ -326,6 +305,8 @@ void process_enable_gardener(ConfVal);
 void process_enable_kafka_export(ConfVal);
 void process_enable_kafka_id(ConfVal);
 void process_enable_kafka_ssl(ConfVal);
+void process_push_token(ConfVal);
+void process_kafka_ssl_verify(ConfVal);
 void process_enable_kafka_tags(ConfVal);
 void process_almond_format(ConfVal);
 void process_gardener_run_interval(ConfVal);
@@ -348,6 +329,7 @@ void process_almond_quickstart(ConfVal);
 void process_run_gardener_at_start(ConfVal);
 void process_store_results(ConfVal);
 void process_almond_sleep( ConfVal);
+static void process_plugin_timeout(ConfVal);
 void process_store_dir(ConfVal);
 void process_truncate_log(ConfVal);
 void process_truncate_log_interval(ConfVal);
@@ -383,11 +365,13 @@ ConfigEntry config_entries[] = {
     {"almond.iamRequiredScope", process_iam_required_scope},
     {"almond.inventoryFileName", process_inventory_file_name},
     {"almond.key", process_almond_key},
+    {"almond.clientCA", process_almond_client_ca},
     {"almond.logHealCommand", process_almond_log_heal},
     {"almond.port", process_almond_port},
     {"almond.pushInterval", process_push_interval},
     {"almond.pushPort", process_push_port},
     {"almond.pushUrl", process_push_url},
+    {"almond.pushToken", process_push_token},
     {"almond.saveInventory", process_save_inventory},
     {"almond.standalone", process_almond_standalone},
     {"almond.tryToHeal", process_almond_heal},
@@ -417,6 +401,7 @@ ConfigEntry config_entries[] = {
     {"scheduler.enableKafkaExport", process_enable_kafka_export},
     {"scheduler.enableKafkaId", process_enable_kafka_id},
     {"scheduler.enableKafkaSSL", process_enable_kafka_ssl},
+    {"scheduler.kafkaSSLVerify", process_kafka_ssl_verify},
     {"scheduler.enableKafkaTag", process_enable_kafka_tags},
     {"scheduler.format", process_almond_format},
     {"scheduler.gardenerRunInterval", process_gardener_run_interval},
@@ -432,6 +417,7 @@ ConfigEntry config_entries[] = {
     {"scheduler.kafkaProducerCertificate", process_kafka_producer_certificate},
     {"scheduler.kafkaStartId", process_kafka_start_id},
     {"scheduler.kafkaTag", process_kafka_tag},
+    {"scheduler.kafkaTopic", process_kafka_topic},
     {"scheduler.key", process_almond_key},
     {"scheduler.logDir", process_log_dir},
     {"scheduler.logPluginOutput", process_log_plugin_output},
@@ -442,6 +428,7 @@ ConfigEntry config_entries[] = {
     {"scheduler.schemaRegistryUrl", process_schema_registry_url},
     {"scheduler.storeResults", process_store_results},
     {"scheduler.sleepMs", process_almond_sleep},
+    {"scheduler.pluginTimeoutSeconds", process_plugin_timeout},
     {"scheduler.storeDir", process_store_dir},
     {"scheduler.truncateLog", process_truncate_log},
     {"scheduler.truncateLogInterval", process_truncate_log_interval},
@@ -475,17 +462,6 @@ static size_t write_cb(void *ptr, size_t size, size_t nmemb, void *userdata) {
 static inline struct json_object* safe_json_string(const char *s) {
     // If the string is NULL (e.g., during interrupted startup), return an empty string
     return json_object_new_string(s ? s : "");
-}
-
-char *trim(char *s) {
-    char *ptr;
-    if (!s)
-        return NULL;   // NULL string
-    if (!*s)
-        return s;      // empty string
-    for (ptr = s + strlen(s) - 1; (ptr >= s) && isspace(*ptr); --ptr);
-    ptr[1] = '\0';
-    return s;
 }
 
 void removeChar(char *str, char garbage) {
@@ -529,7 +505,7 @@ int autodetect_plugins() {
 	FILE *cmd_fp;
     	char buffer[1024];
 
-    	cmd_fp = popen("python3 /opt/almond/scripts/almond_autodiscovery_agent.py --apply --force", "r");
+    	cmd_fp = popen("python3 /opt/almond/scripts/almond_discovery_agent.py --apply --force", "r");
     
     	if (cmd_fp == NULL) {
         	perror("Failed to execute autodetection script");
@@ -557,7 +533,6 @@ int autodetect_plugins() {
         	char line[1024];
 		char value[16];
         	while (fgets(line, sizeof(line), conf_file) != NULL) {
-            		//if (strstr(line, "almond.autodetectPlugins = true") != NULL) {
 			if (sscanf(line, " almond.autodetectPlugins = %15s", value) == 1 && strcmp(value, "true") == 0) {
                 		fprintf(temp_file, "almond.autodetectPlugins=false\n");
             		} else {
@@ -737,7 +712,6 @@ struct json_object *get_labels_by_id(int id)
             continue;
  	const char *idstr = json_object_get_string(jid);
  	if (atoi(idstr) == id) {
-        //if (json_object_get_int(jid) == id) {
             struct json_object *labels = NULL;
             if (json_object_object_get_ex(entry, "labels", &labels))
                 return labels;   // DO NOT json_object_put() this
@@ -748,11 +722,6 @@ struct json_object *get_labels_by_id(int id)
     return NULL; // not found
 }
 
-/*static int cmp_plugin_by_id(const void *a, const void *b) {
-    const PluginItem *pa = *(const PluginItem * const *)a;
-    const PluginItem *pb = *(const PluginItem * const *)b;
-    return pa->id - pb->id;
-}*/
 
 static int contains_scheme(const char *s) {
         return (strstr(s, "http://") == s) || (strstr(s, "https://") == s);
@@ -771,7 +740,6 @@ static int is_ipv6_literal_no_brackets(const char *s) {
         // IPv6 literal contains ':' and does not start with '[' and does not contain scheme
         return (strchr(s, ':') != NULL) && (s[0] != '[') && !contains_scheme(s);
 }
-
 
 
 static void compare_json_nodes(struct json_object *old_node, 
@@ -940,108 +908,17 @@ int is_host_allowed(const char *client_ip) {
         return 0;
 }
 
-void add_plugin_pid(pid_t pid) {
-    	pthread_mutex_lock(&plugin_set_mtx);
-    	for (int i = 0; i < MAX_PLUGINS; i++) {
-        	if (plugin_pid_set[i] == 0) { plugin_pid_set[i] = pid; break; }
-    	}
-    	pthread_mutex_unlock(&plugin_set_mtx);
-}
-
-void remove_plugin_pid(pid_t pid) {
-    	pthread_mutex_lock(&plugin_set_mtx);
-    	for (int i = 0; i < MAX_PLUGINS; i++) {
-        	if (plugin_pid_set[i] == pid) { plugin_pid_set[i] = 0; break; }
-    	}
-    	pthread_mutex_unlock(&plugin_set_mtx);
-}
-
-int is_plugin_pid(pid_t pid) {
-    	int found = 0;
-    	pthread_mutex_lock(&plugin_set_mtx);
-    	for (int i = 0; i < MAX_PLUGINS; i++) {
-        	if (plugin_pid_set[i] == pid) { found = 1; break; }
-    	}
-    	pthread_mutex_unlock(&plugin_set_mtx);
-    	return found;
-}
-
-TrackedPopen tracked_popen(const char *cmd) {
-	int pfd[2];
-    	if (pipe(pfd) == -1) { perror("pipe"); return (TrackedPopen){NULL, -1}; }
-
-    	pid_t pid = fork();
-    	if (pid < 0) {
-        	perror("fork");
-        	close(pfd[0]); close(pfd[1]);
-        	return (TrackedPopen){NULL, -1};
-    	}
-    	if (pid == 0) {
-        	// child
-        	close(pfd[0]);
-        	dup2(pfd[1], STDOUT_FILENO);
-        	close(pfd[1]);
-        	execl("/bin/sh", "sh", "-c", cmd, (char*)NULL);
-        	_exit(127);
-    	}
-
-    	close(pfd[1]);
-    	FILE *fp = fdopen(pfd[0], "r");
-    	return (TrackedPopen){fp, pid};
-}
-
-int tracked_pclose(TrackedPopen *tp) {
-    	/*int status = -1, rc = -1;
-    	if (tp->fp) {
-        	fclose(tp->fp);
-        	rc = waitpid(tp->pid, &status, 0);
-        	if (rc == tp->pid) {
-            		if (WIFEXITED(status)) return WEXITSTATUS(status);
-            		else return -1;
-        	}
-    	}
-    	return -1;*/
-	if (!tp || !tp->fp) return -1;
-	fclose(tp->fp);
-	int status, rc;
-	do {
-        	rc = waitpid(tp->pid, &status, 0);
-    	} while (rc == -1 && errno == EINTR);
-	if (rc == -1) {
-		return -1;
-	}
-	if (WIFEXITED(status))       
-		return WEXITSTATUS(status);
-    	else if (WIFSIGNALED(status)) 
-		return 128 + WTERMSIG(status);
-    	else         
-                return -1;
-}
 
 int getNextMessage() {
 	int count = 0;
 	for (int i = 0; i < 5; ++i) {
 		if (logmessage_id[i] == 0) {
 			logmessage_id[i] = 1;
-			//printf("DEBUG count is %d\n", count);
 			return count;
 		}
 		count++;
 	}
 	// Buffer full clear it
-	/*for (int j = 0; j < 5; j++) {
-		logmessage_id[j] = 0;
-		//memset(logmessages[j], 0, logmessage_size * sizeof(char));
-		if (logmessages[j] != NULL && logmessage_size > 0) {
-			 printf("DEBUG: logmessage[%d] = %s\n", j, logmessages[j]);
-			 printf("Now clear with memset...\n"); 
-   			 memset(logmessages[j], 0, logmessage_size * sizeof(char));
-		} else {
-    			// Handle the error, e.g., log an error message or exit the program
-    			fprintf(stderr, "Error: logmessages[j] is NULL or logmessage_size is invalid.\n");
-    			exit(EXIT_FAILURE);
-		}
-	}*/
 	return 0;
 }
 
@@ -1055,66 +932,10 @@ void logInfo(const char*message, int severity,int mode) {
         printf("%s\n", message);
 }
 
-void checkCtMemoryAlloc() {
-	if (confDir == NULL) {
-                fprintf(stderr, "Failed to allocate memory.\n");
-        }
-	if (dataDir == NULL) {
-                fprintf(stderr, "Failed to allocate memory [dataDir].\n");
-        }
-	if (pluginDir == NULL) {
-                fprintf(stderr, "Failed to allocate memory [pluginDir].\n");
-        }
-	if (pluginDeclarationFile == NULL) {
-                fprintf(stderr, "Failed to allocate memory [pluginDeclarationFile].\n");
-        }
-	if (storeDir == NULL) {
-                fprintf(stderr, "Failed to allocate memory [storeDir].\n");
-        }
-        if (infostr == NULL) {
-                fprintf(stderr, "Failed to allocate memory [infostr].\n");
-        }
-        if (logDir == NULL) {
-                fprintf(stderr, "Failed to allocate memory [logDir].\n");
-        }
-        if (fileName == NULL) {
-                fprintf(stderr, "Failed to allocate memory [fileName].\n");
-        }
-	if (logfile == NULL ) {
-		fprintf(stderr, "Failed to allocate memory [logfile].\n");
-	}
-        if (dataFileName == NULL ) {
-                fprintf(stderr, "Failed to allocate memory [dataFileName].\n");
-        }
-        if (backupDirectory == NULL ) {
-                fprintf(stderr, "Failed to allocate memory [backupDirectory].\n");
-        }
-        if (newFileName == NULL ) {
-                fprintf(stderr, "Failed to allocate memory [newFileName].\n");
-        }
-	if (gardenerRetString == NULL) {
-		fprintf(stderr, "Failed to allocate memory [gardenerRetString].\n");
-	}
-	if (pluginCommand == NULL) {
-		fprintf(stderr, "Failed to allocate memory [pluginCommand].\n");
-	}
-	if (pluginReturnString == NULL) {
-		fprintf(stderr, "Failed to allocate memory [pluginReturnString].\n");
-	}
-	if (storeName == NULL) {
-		fprintf(stderr, "Failed to allocare memory [storeName].\n");
-	}
-	/*if (apiMessage == NULL) {
-		fprintf(stderr, "Failed to allocate memory [apiMessage].\n");
-	}*/
-}
 
-void updateHostName(char * str) {
-	for (int i = 0; i < 255; i++) {
-                hostName[i] = str[i];
-                if (str[i] == '\0')
-                        break;
-        }
+static void updateHostName(const char *name)
+{
+    snprintf(hostName, hostname_size + 1, "%s", name);
     almond_api_publish_hostname(hostName);
 }
 
@@ -1223,66 +1044,16 @@ static int compress_log(const char* src_filename, const char* dest_filename) {
     return !read_error && source_result == 0 && archive_result == Z_OK ? 0 : -1;
 }
 
-static void run_plugin_check(PluginItem *item, bool allow_heal) {
-	if (!item) return;
+static void record_plugin_attempt(PluginItem *item, const PluginAttempt *attempt, bool allow_heal)
+{
+    int prevRet = item->output.retCode;
+    bool had_previous_state = item->statusInitialized;
+    time_t now = attempt->started_at;
+    item->output.retCode = attempt->status;
+    free(item->output.retString);
+    item->output.retString = attempt->output;
 
-    	/* 1) Save old return code and start timers */
-    	int    prevRet = item->output.retCode;
-        bool had_previous_state = item->statusInitialized;
-    	clock_t start  = clock();
-    	time_t  now    = time(NULL);
-
-    	/* 2) Build full plugin command */
-    	char *cmd = NULL;
-    TrackedPopen tp = {0};
-    if (asprintf(&cmd, "%s/%s", pluginDir, item->command) >= 0) {
-        snprintf(infostr, infostr_size, "Running command '%s'.", cmd);
-        writeLog(trim(infostr), 0, 0);
-        tp = tracked_popen(cmd);
-        free(cmd);
-    }
-    if (!tp.fp) {
-        	perror("tracked_popen");
-        	item->output.retCode = 3;
-        free(item->output.retString);
-        item->output.retString = strdup("UNKNOWN: Failed to run command");
-    	}
-    	else {
-        	add_plugin_pid(tp.pid);
-
-        	char *last_line = NULL;
-        	char  buf[pluginoutput_size];
-
-        	while (fgets(buf, sizeof buf, tp.fp)) {
-            		char *t = trim(buf);
-            		if (*t) {
-                		free(last_line);
-                		last_line = strdup(t);
-            		}
-        	}
-        	int rc = tracked_pclose(&tp);
-        	remove_plugin_pid(tp.pid);
-
-        item->output.retCode = rc;
-
-        	/* 5) Safely replace retString, capped at pluginoutput_size */
-        	free(item->output.retString);
-        	item->output.retString = NULL;
-
-        	if (last_line) {
-            		size_t len = strlen(last_line);
-            		if (len >= (size_t)pluginoutput_size) {
-                		len = pluginoutput_size - 1;
-            		}
-            		item->output.retString = malloc(len + 1);
-            		if (item->output.retString) {
-                		memcpy(item->output.retString, last_line, len);
-                		item->output.retString[len] = '\0';
-            		}
-            		free(last_line);
-        	}
-    	}
-    	/* 6) Format current timestamp */
+    /* 6) Format current timestamp */
 		char ts_now[TIMESTAMP_SIZE];
 		char iso_ts_now[TIMESTAMP_SIZE];
 		struct tm tm_now;
@@ -1332,7 +1103,9 @@ static void run_plugin_check(PluginItem *item, bool allow_heal) {
         	item->lastChangeTimestamp[sizeof item->lastChangeTimestamp - 1] = '\0';
     	}
 
-		if (send_alerts_to_slack || send_alerts_to_email) {
+		if (send_alerts_to_slack || send_alerts_to_email ||
+		    alert_config.send_alerts_to_ilert || alert_config.send_alerts_to_prometheus ||
+		    alert_config.send_alerts_to_pagerduty || alert_config.send_alerts_to_opsgenie) {
 			AlertDetails alert = {
 				.host = hostName,
 				.check_name = item->name,
@@ -1364,17 +1137,9 @@ static void run_plugin_check(PluginItem *item, bool allow_heal) {
     	/* 10) Save prevRetCode for next iteration */
     	item->output.prevRetCode = prevRet;
 
-    	/* 11) Print elapsed time */
-    	double ms = (double)(clock() - start) * 1000.0 / CLOCKS_PER_SEC;
-    	/*printf("%s executed in %.0f ms (ret=%d)\n\n",
-           item->name,
-           ms,
-           item->output.retCode);*/
-	snprintf(infostr, infostr_size, "%s executed in %.0f ms (ret=%d)", item->name, ms, item->output.retCode);
+    	snprintf(infostr, infostr_size, "%s executed in %llu ms (ret=%d)", item->name,
+                 (unsigned long long)attempt->duration_ms, item->output.retCode);
 	writeLog(trim(infostr), 0, 0);
-     	//ct = clock() -ct;
-        //snprintf(infostr, infostr_size, "%s executed. Execution took %.0f milliseconds.\n", g_plugins[storeIndex]->name, (double)ct);
-        //writeLog(trim(infostr), 0, 0);
         if (logPluginOutput) {
                 char* o_info;
                 int o_info_size = pluginmessage_size + 195;
@@ -1383,7 +1148,7 @@ static void run_plugin_check(PluginItem *item, bool allow_heal) {
                         writeLog("Could not allocate memory for variable 'o_info'.", 2, 0);
                 }
 		else {
-                	snprintf(o_info, (size_t)o_info_size, "%s : %s", item->name, item->output.retString);
+                	snprintf(o_info, (size_t)o_info_size, "%s : %s", item->name, item->output.retString ? item->output.retString : "");
                 	writeLog(trim(o_info), 0, 0);
                 	free(o_info);
                	 	o_info = NULL;
@@ -1398,9 +1163,28 @@ static void run_plugin_check(PluginItem *item, bool allow_heal) {
         heal_check_result(item, prevRet, had_previous_state, allow_heal);
 }
 
+static void run_plugin_check(PluginItem *item, bool allow_heal)
+{
+    if (!item)
+        return;
+    PluginAttempt attempt = almond_prepare_plugin_attempt(item->command, true);
+    almond_execute_plugin_attempt(&attempt);
+    record_plugin_attempt(item, &attempt, allow_heal);
+}
+
 void run_plugin(PluginItem *item)
 {
     run_plugin_check(item, true);
+}
+
+/* Called with mtx held by an API request that is serialized with the scheduler. */
+void run_plugin_releasing_lock(PluginItem *item)
+{
+    PluginAttempt attempt = almond_prepare_plugin_attempt(item->command, true);
+    pthread_mutex_unlock(&mtx);
+    almond_execute_plugin_attempt(&attempt);
+    pthread_mutex_lock(&mtx);
+    record_plugin_attempt(item, &attempt, true);
 }
 
 /* The caller holds plugin_cycle_mutex, so no new API request or check can be queued. */
@@ -1410,7 +1194,7 @@ static int reload_plugin_configuration(bool preserve_state)
     pthread_mutex_lock(&mtx);
     while (plugin_workers)
         pthread_cond_wait(&plugin_workers_idle, &mtx);
-    if (is_stopping) {
+    if (almond_stop_requested()) {
         pthread_mutex_unlock(&mtx);
         return -1;
     }
@@ -1425,7 +1209,7 @@ static int reload_plugin_configuration(bool preserve_state)
         almond_api_publish_plugin_count(decCount);
         declaration_size = output_size = getPluginCount();
         rescheduleChecks();
-        if (!is_stopping)
+        if (!almond_stop_requested())
             publish_plugin_results();
     }
     pthread_mutex_unlock(&mtx);
@@ -1441,7 +1225,34 @@ void execute_all_plugins(void) {
     }
 }
 
+static int push_progress(void *data, curl_off_t download_total, curl_off_t downloaded,
+                         curl_off_t upload_total, curl_off_t uploaded)
+{
+    (void)data;
+    (void)download_total;
+    (void)downloaded;
+    (void)upload_total;
+    (void)uploaded;
+    return almond_stop_requested() ? 1 : 0;
+}
+
+/* Shared secret expected by the /receive endpoint of the Howru proxy. */
+void process_push_token(ConfVal value) {
+	snprintf(push_token, sizeof push_token, "%s",
+		 strcmp(value.strval, "None") == 0 ? "" : value.strval);
+}
+
+static struct curl_slist *push_auth_header(struct curl_slist *hdrs) {
+	char header[sizeof push_token + 32];
+	if (push_token[0] == '\0')
+		return hdrs;
+	snprintf(header, sizeof header, "X-Almond-Token: %s", push_token);
+	struct curl_slist *updated = curl_slist_append(hdrs, header);
+	return updated ? updated : hdrs;
+}
+
 int post_json_file_stream(const char *url, const char *filepath) {
+    char message[512];
 	CURL *c = NULL;
    	struct curl_slist *hdrs = NULL;
 	FILE *f = NULL;
@@ -1451,14 +1262,14 @@ int post_json_file_stream(const char *url, const char *filepath) {
 
     	f = fopen(filepath, "rb");
     	if (!f) {
-		snprintf(infostr, infostr_size, "[push_json] Can not open file '%s'.", filepath);
-		writeLog(infostr, 1, 0); 
+		snprintf(message, sizeof message, "[push_json] Can not open file '%s'.", filepath);
+		writeLog(message, 1, 0); 
 		fprintf(stderr, "ERROR: cannot open file '%s'\n", filepath); 
 		return -1; 
 	}
     	if (fstat(fileno(f), &st) != 0) { 
-		snprintf(infostr, infostr_size, "[push_json] fstat failed for '%s'.", filepath);
-                writeLog(infostr, 1, 0);     
+		snprintf(message, sizeof message, "[push_json] fstat failed for '%s'.", filepath);
+                writeLog(message, 1, 0);     
 		fprintf(stderr, "ERROR: fstat failed for '%s'\n", filepath); 
 		fclose(f); 
 		return -1; 
@@ -1473,6 +1284,7 @@ int post_json_file_stream(const char *url, const char *filepath) {
 	}
 
     	hdrs = curl_slist_append(NULL, "Content-Type: application/json");
+	hdrs = push_auth_header(hdrs);
     	curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
     	curl_easy_setopt(c, CURLOPT_URL, url);
     	curl_easy_setopt(c, CURLOPT_POST, 1L);
@@ -1482,20 +1294,20 @@ int post_json_file_stream(const char *url, const char *filepath) {
     	curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_cb);
     	curl_easy_setopt(c, CURLOPT_WRITEDATA, &rb);
 
-    	/* DEBUG: verbose output to stderr */
-    	curl_easy_setopt(c, CURLOPT_VERBOSE, 1L);
     	curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
 
+    	curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    	curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, push_progress);
     	CURLcode res = curl_easy_perform(c);
     	if (res != CURLE_OK) {
-		snprintf(infostr, infostr_size, "[push_json] curl_easy_perform failed: %s.", curl_easy_strerror(res));
-                writeLog(infostr, 1, 0);     
+		snprintf(message, sizeof message, "[push_json] curl_easy_perform failed: %s.", curl_easy_strerror(res));
+                writeLog(message, 1, 0);     
         	fprintf(stderr, "curl_easy_perform failed: %s\n", curl_easy_strerror(res));
     	} else {
         	long http_code = 0;
         	curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http_code);
-		snprintf(infostr, infostr_size, "[push_json] HTTP status: '%ld'.", http_code);
-                writeLog(infostr, 0, 0);     
+		snprintf(message, sizeof message, "[push_json] HTTP status: '%ld'.", http_code);
+                writeLog(message, 0, 0);     
         	fprintf(stderr, "HTTP status: %ld\n", http_code);
         	if (rb.len) 
 			fprintf(stderr, "Response body: %s\n", rb.data);
@@ -1511,6 +1323,7 @@ int post_json_file_stream(const char *url, const char *filepath) {
 }
 
 int post_metrics_file_stream(const char *url, const char *filepath) {
+    char message[512];
         CURL *c = NULL;
         struct curl_slist *hdrs = NULL;
         FILE *f = NULL;
@@ -1520,14 +1333,14 @@ int post_metrics_file_stream(const char *url, const char *filepath) {
 
         f = fopen(filepath, "rb");
         if (!f) {
-                snprintf(infostr, infostr_size, "[push_metrics] Can not open file '%s'.", filepath);
-                writeLog(infostr, 1, 0);
+                snprintf(message, sizeof message, "[push_metrics] Can not open file '%s'.", filepath);
+                writeLog(message, 1, 0);
                 fprintf(stderr, "ERROR: cannot open file '%s'\n", filepath);
                 return -1;
         }
         if (fstat(fileno(f), &st) != 0) {
-                snprintf(infostr, infostr_size, "[push_metrics] fstat failed for '%s'.", filepath);
-                writeLog(infostr, 1, 0);
+                snprintf(message, sizeof message, "[push_metrics] fstat failed for '%s'.", filepath);
+                writeLog(message, 1, 0);
                 fprintf(stderr, "ERROR: fstat failed for '%s'\n", filepath);
                 fclose(f);
                 return -1;
@@ -1541,8 +1354,7 @@ int post_metrics_file_stream(const char *url, const char *filepath) {
                 return -1;
         }
 	hdrs = curl_slist_append(NULL, "Content-Type: text/plain; version=0.0.4; charset=utf-8");
-	// If you want to use the newer OpenMetrics format
-	// hdrs = curl_slist_append(NULL, "Content-Type: application/openmetrics-text; version=1.0.0; charset=utf-8");
+	hdrs = push_auth_header(hdrs);
         curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
         curl_easy_setopt(c, CURLOPT_URL, url);
         curl_easy_setopt(c, CURLOPT_POST, 1L);
@@ -1552,20 +1364,20 @@ int post_metrics_file_stream(const char *url, const char *filepath) {
         curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_cb);
         curl_easy_setopt(c, CURLOPT_WRITEDATA, &rb);
 
-        /* DEBUG: verbose output to stderr */
-        curl_easy_setopt(c, CURLOPT_VERBOSE, 1L);
         curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
 
+        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, push_progress);
         CURLcode res = curl_easy_perform(c);
         if (res != CURLE_OK) {
-                snprintf(infostr, infostr_size, "[push_metrics] curl_easy_perform failed: %s.", curl_easy_strerror(res));
-                writeLog(infostr, 1, 0);
+                snprintf(message, sizeof message, "[push_metrics] curl_easy_perform failed: %s.", curl_easy_strerror(res));
+                writeLog(message, 1, 0);
                 fprintf(stderr, "curl_easy_perform failed: %s\n", curl_easy_strerror(res));
         } else {
                 long http_code = 0;
                 curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http_code);
-                snprintf(infostr, infostr_size, "[push_metrics] HTTP status: '%ld'.", http_code);
-                writeLog(infostr, 1, 0);
+                snprintf(message, sizeof message, "[push_metrics] HTTP status: '%ld'.", http_code);
+                writeLog(message, http_code >= 200 && http_code < 300 ? 0 : 1, 0);
                 fprintf(stderr, "HTTP status: %ld\n", http_code);
                 if (rb.len)
                         fprintf(stderr, "Response body: %s\n", rb.data);
@@ -1581,30 +1393,31 @@ int post_metrics_file_stream(const char *url, const char *filepath) {
 }
 
 
-int post_file_stream(const char *url, const char *filepath) {
+int post_file_stream(const char *url, const char *filepath, const char *hostname) {
+    char message[512];
         CURL *c = NULL;
         struct curl_slist *hdrs = NULL;
         FILE *f = NULL;
         struct stat st;
         struct resp_buf rb = { .data = NULL, .len = 0 };
         int rc = -1;
-	char hostname_header[hostname_size + sizeof("X-Hostname: ")];
+	char hostname_header[strlen(hostname) + sizeof("X-Hostname: ")];
 
-	snprintf(hostname_header, sizeof(hostname_header), "X-Hostname: %s", hostName);
+	snprintf(hostname_header, sizeof(hostname_header), "X-Hostname: %s", hostname);
         f = fopen(filepath, "rb");
         if (!f) {
-                snprintf(infostr, infostr_size,
+                snprintf(message, sizeof message,
                          "[push_file] Cannot open file '%s'.", filepath);
-                writeLog(infostr, 1, 0);
+                writeLog(message, 1, 0);
                 fprintf(stderr, "ERROR: cannot open file '%s'\n", filepath);
                 return -1;
         }
 
         if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) {
-                snprintf(infostr, infostr_size,
+                snprintf(message, sizeof message,
                          "[push_file] Invalid file or fstat failed for '%s'.",
                          filepath);
-                writeLog(infostr, 1, 0);
+                writeLog(message, 1, 0);
                 fclose(f);
                 return -1;
         }
@@ -1624,6 +1437,7 @@ int post_file_stream(const char *url, const char *filepath) {
         hdrs = curl_slist_append(NULL, "Content-Type: application/gzip");
 	if (!hdrs)
 		goto cleanup;
+	hdrs = push_auth_header(hdrs);
 	struct curl_slist *new_hdrs = curl_slist_append(hdrs, hostname_header);
 	if (!new_hdrs)
 		goto cleanup;
@@ -1650,26 +1464,27 @@ int post_file_stream(const char *url, const char *filepath) {
         curl_easy_setopt(c, CURLOPT_WRITEDATA, &rb);
 
         /* Debug and timeout */
-        curl_easy_setopt(c, CURLOPT_VERBOSE, 1L);
         curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
         curl_easy_setopt(c, CURLOPT_TIMEOUT, 300L);
 
+        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, push_progress);
         CURLcode res = curl_easy_perform(c);
 
         if (res != CURLE_OK) {
-                snprintf(infostr, infostr_size,
+                snprintf(message, sizeof message,
                          "[push_file] curl_easy_perform failed: %s.",
                          curl_easy_strerror(res));
-                writeLog(infostr, 1, 0);
+                writeLog(message, 1, 0);
                 fprintf(stderr, "curl_easy_perform failed: %s\n",
                         curl_easy_strerror(res));
         } else {
                 long http_code = 0;
                 curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http_code);
 
-                snprintf(infostr, infostr_size,
+                snprintf(message, sizeof message,
                          "[push_file] HTTP status: '%ld'.", http_code);
-                writeLog(infostr, 1, 0);
+                writeLog(message, 1, 0);
 
                 fprintf(stderr, "HTTP status: %ld\n", http_code);
 
@@ -1689,320 +1504,49 @@ cleanup:
         return rc;
 }
 
-/*int post_json_file_stream(const char *url, const char *filepath) {
-	CURL *c = NULL;
-    	struct curl_slist *hdrs = NULL;
-    	FILE *f = NULL;
-    	struct stat st;
-	int rc = -1;
 
-	f = fopen(filepath, "rb");
-    	if (!f) {
-        	fprintf(stderr, "Failed to open file: %s\n", filepath);
-        	return -1;
-    	}
-    	if (fstat(fileno(f), &st) != 0) {
-        	fprintf(stderr, "Failed to stat file: %s\n", filepath);
-        	fclose(f);
-        	return -1;
-   	}
-
-    	curl_global_init(CURL_GLOBAL_DEFAULT);
-    	c = curl_easy_init();
-    	if (!c) {
-        	fclose(f);
-        	curl_global_cleanup();
-        	return -1;
-    	}
-
-    	hdrs = curl_slist_append(hdrs, "Content-Type: application/json");
-    	curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
-    	curl_easy_setopt(c, CURLOPT_URL, url);
-    	curl_easy_setopt(c, CURLOPT_UPLOAD, 1L);
-    	curl_easy_setopt(c, CURLOPT_READDATA, f);
-    	curl_easy_setopt(c, CURLOPT_INFILESIZE_LARGE, (curl_off_t)st.st_size);
-    	curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-    	curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
-
-	CURLcode res = curl_easy_perform(c);
-    	if (res != CURLE_OK) {
-        	fprintf(stderr, "curl error: %s\n", curl_easy_strerror(res));
-        	rc = -1;
-    	} 
-	else {
-        	long http_code = 0;
-        	curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http_code);
-        	if (http_code >= 200 && http_code < 300) rc = 0;
-        	else {
-            		fprintf(stderr, "Server returned HTTP status %ld\n", http_code);
-            		rc = -1;
-        	}
-    	}
-
-    	curl_slist_free_all(hdrs);
-    	curl_easy_cleanup(c);
-    	curl_global_cleanup();
-    	fclose(f);
-    	return rc;
-}*/
-
-int toggleHostName(char *name) {
-        FILE * fPtr = NULL;
-        FILE * fTemp = NULL;
-        char * filename = NULL;
-        char * tempfile = NULL;
-
-        char buffer[1000];
-        char fhost[20] = "scheduler.hostName=";
-        char newline[300];
-        filename = "/etc/almond/almond.conf";
-        tempfile = "/etc/almond/almond.temp";
-
-        int i = 0, j = 0;
-        while(fhost[i] != '\0') {
-                newline[j] = fhost[i];
-                i++;
-                j++;
-        }
-        i = 0;
-        while (name[i] != '\0') {
-                newline[j] = name[i];
-                i++;
-                j++;
-        }
-        newline[j] = '\0';
-
-        fPtr = fopen(filename, "r");
-        fTemp = fopen(tempfile, "w");
-
-        if (fPtr == NULL || fTemp == NULL) {
-                writeLog("Could not update hostname value in configuration file. Read error.", 1, 0);
-                exit(EXIT_SUCCESS);
-        }
-
-        int changed = 0;
-        while ((fgets(buffer, 1000, fPtr)) != NULL){
-                char *pch = strstr(buffer, fhost);
-                if (pch) {
-                        fputs(newline, fTemp);
-                        fputs("\n", fTemp);
-                        changed = 1;
-                }
-                else
-                        fputs(buffer, fTemp);
-        }
-        if (changed == 0) {
-                // append to file
-                fclose(fTemp);
-                fTemp = NULL;
-                fTemp = fopen("/etc/almond/almond.temp", "a");
-                fprintf(fTemp, "%s\n", newline);
-        }
-        fclose(fPtr);
-        fclose(fTemp);
-        fPtr = fTemp = NULL;
-        remove(filename);
-        rename(tempfile, filename);
-        writeLog("Updated almond.conf file", 0, 0);
-        return 0;
+static int toggleHostName(const char *name)
+{
+    return almond_write_config_value("scheduler.hostName", name);
 }
 
-int toggleExportFileName(char *name, int mode) {
-        FILE * fPtr = NULL;
-        FILE * fTemp = NULL;
-        char * filename = NULL;
-        char * tempfile = NULL;
-
-        char buffer[1000];
-        char dFile[15] = "data.jsonFile=";
-	char mFile[18] = "data.metricsFile=";
-        char newline[300];
-        filename = "/etc/almond/almond.conf";
-        tempfile = "/etc/almond/almond.temp";
-
-        int i = 0, j = 0;
-	if (mode == 0) {
-        	while(dFile[i] != '\0') {
-                	newline[j] = dFile[i];
-               		i++;
-                	j++;
-        	}
-	}
-	if (mode == 1) {
-                while(mFile[i] != '\0') {
-                        newline[j] = mFile[i];
-                        i++;
-                        j++;
-                }
-        }
-        i = 0;
-        while (name[i] != '\0') {
-                newline[j] = name[i];
-                i++;
-                j++;
-        }
-        newline[j] = '\0';
-
-        fPtr = fopen(filename, "r");
-        fTemp = fopen(tempfile, "w");
-
-        if (fPtr == NULL || fTemp == NULL) {
-                writeLog("Could not update filename value in configuration file. Read error.", 1, 0);
-                exit(EXIT_SUCCESS);
-        }
-
-        int changed = 0;
-        while ((fgets(buffer, 1000, fPtr)) != NULL){
-                char *pch = NULL;
-	        if (mode == 0)
-			pch = strstr(buffer, dFile);
-		else if (mode == 1)
-			pch = strstr(buffer, mFile);
-                if (pch) {
-                        fputs(newline, fTemp);
-                        fputs("\n", fTemp);
-                        changed = 1;
-                }
-                else
-                        fputs(buffer, fTemp);
-        }
-        if (changed == 0) {
-                // append to file
-                fclose(fTemp);
-                fTemp = NULL;
-                fTemp = fopen("/etc/almond/almond.temp", "a");
-                fprintf(fTemp, "%s\n", newline);
-        }
-        fclose(fPtr);
-        fclose(fTemp);
-        fPtr = fTemp = NULL;
-        remove(filename);
-        rename(tempfile, filename);
-        writeLog("Updated almond.conf file", 0, 0);
-        return 0;
+static int toggleExportFileName(const char *name, int mode)
+{
+    return almond_write_config_value(mode ? "data.metricsFile" : "data.jsonFile", name);
 }
 
-void updateFileName(char value[100], int mode) {
-	int count = 1;
-        char oldName[50];
+static bool valid_export_filename(const char *value, int mode)
+{
+    size_t size = mode ? metricsfilename_size : jsonfilename_size;
+    const char *suffix = mode ? ".metrics" : ".json";
+    if (!*value || strchr(value, '/') || strcmp(value, ".") == 0 || strcmp(value, "..") == 0)
+        return false;
+    return strlen(value) + (strchr(value, '.') ? 0 : strlen(suffix)) < size;
+}
 
-	if (mode == 0) {
-        	for (int c = 0; c < sizeof(oldName); c++) {
-        		oldName[c] = jsonFileName[c];
-        		jsonFileName[c] = '\0';
-        	}
-	}
-	else if (mode == 1) {
-		for (int c = 0; c < sizeof(oldName); c++) {
-                        oldName[c] = metricsFileName[c];
-                        metricsFileName[c] = '\0';
-                }
-	}
-        for (int i = 0; i < strlen(value); i++) {
-        	if (value[i] == '\n')
-                	break;
-        	else {
-			if (mode == 0)
-               			jsonFileName[i] = value[i];
-			if (mode == 1)
-				metricsFileName[i] = value[i];
-                }
-                if (value[i] == '\0')
-                	break;
-               	count++;
-                if (count == 45) {
-			if (mode == 0)
-                		writeLog("New jsonfile name possibly writing over buffer size and will be truncated.", 1, 0);
-			if (mode == 1)
-				writeLog("New metrics filename possible writing over buffer size and will be truncated.", 1, 0);
-                       	break;
-                }
+static int updateFileName(const char *value, int mode)
+{
+    if (!valid_export_filename(value, mode))
+        return -1;
+    char *filename = mode ? metricsFileName : jsonFileName;
+    size_t size = mode ? metricsfilename_size : jsonfilename_size;
+    const char *directory = mode ? storeDir : dataDir;
+    const char *suffix = strchr(value, '.') ? "" : mode ? ".metrics" : ".json";
+    char *updated = NULL;
+    if (asprintf(&updated, "%s%s", value, suffix) < 0)
+        return -1;
+    int result = toggleExportFileName(updated, mode);
+    if (result == 0 && strcmp(filename, updated) != 0) {
+        char *old_path = NULL;
+        if (asprintf(&old_path, "%s/%s", directory, filename) >= 0) {
+            if (unlink(old_path) != 0 && errno != ENOENT)
+                writeLog("Could not remove the previous export file.", 1, 0);
+            free(old_path);
         }
-        if (count == 45) {
-		if (mode == 0) {
-        		strcat(jsonFileName, ".json");
-               		jsonFileName[50] = '\0';
-		}
-		else if (mode == 1) {
-			strcat(metricsFileName, ".metrics");
-			metricsFileName[50] = '\0';
-		}
-        }
-        else {
-		if (mode == 0) {
-        		char *ext = strrchr(jsonFileName, '.');
-                	if (ext) {
-                		if (*(ext+1) == '\0') {
-                        		writeLog("New jsonfile name is ending with a dot.", 1, 0);
-                        	}
-                        	jsonFileName[strlen(value)+1] = '\0';
-                	}
-                	else {
-                		strcat(jsonFileName, ".json");
-                        	jsonFileName[strlen(value)+6] = '\0';
-                	}
-			snprintf(infostr, infostr_size, "Json export file name changed to '%s'.", jsonFileName);
-		}
-		else if (mode == 1) {
-			char *ext = strrchr(metricsFileName, '.');
-                        if (ext) {
-                                if (*(ext+1) == '\0') {
-                                        writeLog("New metrics filname is ending with a dot.", 1, 0);
-                                }
-                                metricsFileName[strlen(value)+1] = '\0';
-                        }
-                        else {
-                                strcat(metricsFileName, ".metrics");
-                                metricsFileName[strlen(value)+9] = '\0';
-                        }
-			snprintf(infostr, infostr_size, "Metrics filename changed to '%s'.", metricsFileName);
-		}
-
-	}
-       	writeLog(infostr, 1, 0);
-       	writeLog("If using howru api together with Almond, you need to restart Howru service.", 2, 0);
-	if (mode == 0)
-       		toggleExportFileName(jsonFileName, 0);
-	else if (mode == 1)
-		toggleExportFileName(metricsFileName, 1);
-       	char * removeFileName = NULL;
-        if (mode == 0)
-		removeFileName = malloc(datafilename_size);
-	else if (mode == 1)
-		removeFileName = malloc(100);
-	if (removeFileName == NULL) {
-       		writeLog("Could not allocate memory for removing old file.", 1, 0);
-        }
-        else {
-		if (mode == 0) {
-        		memset(removeFileName, '\0', datafilename_size);
-                	snprintf(removeFileName, datafilename_size, "%s%c%s", dataDir, '/', oldName);
-			if (remove(removeFileName) == 0) {
-                        	snprintf(infostr, infostr_size, "Json export file '%s' is removed.", oldName);
-                        	writeLog(infostr, 1, 0);
-                	}
-                	else {
-                        	snprintf(infostr, infostr_size, "Could not remove old export file '%s'.", oldName);
-                        	writeLog(infostr, 1, 0);
-                	}
-		}
-		else if (mode == 1) {
-			memset(removeFileName, '\0',100);
-                        snprintf(removeFileName, 100, "%s%c%s", storeDir, '/', oldName);
-			if (remove(removeFileName) == 0) {
-                                snprintf(infostr, infostr_size, "Metrics export file '%s' is removed.", oldName);
-                                writeLog(infostr, 1, 0);
-                        }
-                        else {
-                                snprintf(infostr, infostr_size, "Could not remove old metrics file '%s'.", oldName);
-                                writeLog(infostr, 1, 0);
-                        }
-		}
-        }
-        if (removeFileName != NULL) {
-        	free(removeFileName);
-                removeFileName = NULL;
-        }
+        snprintf(filename, size, "%s", updated);
+    }
+    free(updated);
+    return result;
 }
 
 int compare_timestamps(const void* a, const void* b) {
@@ -2018,7 +1562,6 @@ int compare_timestamps(const void* a, const void* b) {
 
     return 0;
 }
-
 
 
 void print_io_stats() {
@@ -2039,7 +1582,6 @@ int check_plugin_conf_file(char *declarationFile)
 }
 
 
-
 void rescheduleChecks()
 {
     if (initTimeScheduler(true) == 0 && g_current_scheduler_cnt > 1)
@@ -2055,454 +1597,201 @@ static void replace_plugin_output(PluginItem *item, const char *text)
     }
 }
 
-int updateValuesFromUdfFile(char id[3]) {
-	FILE *fp = NULL;
-	char* token;
-	char filename[30];
-	size_t buffer_size = pluginoutput_size + 100;
-	char buffer[buffer_size];
-	char columns[2][pluginoutput_size];
-	int columnCount = 0;
-	int pId = -1;
+static int updateValuesFromUdfFile(const char *id)
+{
+    int file_id;
+    if (!almond_parse_int(id, 0, INT_MAX, &file_id))
+        return -1;
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, ALMOND_API_COMMAND_DIR "/%s.udf", id);
+    FILE *file = almond_open_command_file(path);
+    if (!file)
+        return -1;
 
-	strcpy(filename, "/opt/almond/api_cmd/");
-	strncat(filename, trim(id), 3);
-	strncat(filename, ".udf", 5);
-
-	fp = fopen(filename, "r");
-	if (fp == NULL) {
-		writeLog("Could not open update file in api_cmd directory.", 1, 0);
-		return 2;
-	}
-	while (fgets(buffer, buffer_size, fp)) {
-		char *saveptr = NULL;
-		token = strtok_r(buffer, "\t", &saveptr);
-		while (token != NULL) {
-			strncpy(columns[columnCount], token, pluginoutput_size - 1);
-			columns[columnCount][pluginoutput_size - 1] = '\0';
-			columnCount++;
-			token = strtok_r(NULL, "\t", &saveptr);
-		}
-		if (strcmp(columns[0], "item_id") == 0) {
-			snprintf(infostr, infostr_size, "Updating pluginitem with id '%s' from update file.", trim(columns[1]));
-			writeLog(infostr, 0, 0);
-			pId = atoi(columns[1]);
-		}
-		if (getPluginItem((size_t)pId)) {
-			if (strcmp(columns[0], "item_lastruntimestamp") == 0) {
-				//strncpy(g_plugins[pId].lastRunTimestamp, trim(columns[1]), 20);
-				snprintf(g_plugins[pId]->lastRunTimestamp, 20, "%s", trim(columns[1])); 
-			}
-			else if (strcmp(columns[0], "item_lastchangetimestamp") == 0) {
-				//strncpy(g_plugins[pId].lastChangeTimestamp, trim(columns[1]), 20);
-				snprintf(g_plugins[pId]->lastChangeTimestamp, 20, "%s", trim(columns[1]));
-			}
-			else if (strcmp(columns[0], "item_nextruntimestamp") == 0) {
-				//strncpy(g_plugins[pId].nextRunTimestamp, trim(columns[1]), 20);
-				snprintf(g_plugins[pId]->nextRunTimestamp, 20, "%s", trim(columns[1]));
-			}
-			else if (strcmp(columns[0], "item_statuschanged") == 0) {
-				//strncpy(g_plugins[pId].statusChanged, trim(columns[1]), 1);
-				snprintf(g_plugins[pId]->statusChanged, 2, "%s", trim(columns[1]));
-			}
-			else if (strcmp(columns[0], "output_retcode") == 0) {
-				//strcpy(outputs[pId].retCode, trim(columns[1]));
-				g_plugins[pId]->output.retCode = atoi(trim(columns[1]));
-			}
-			else if (strcmp(columns[0], "output_retstring") == 0) {
-				//strcpy(outputs[pId].retString, trim(columns[1]));
-				replace_plugin_output(g_plugins[pId], trim(columns[1])); 
-			}
-		}
-		columnCount = 0;
-	}
-	fclose(fp);
-	fp = NULL;
-	remove(filename);
-	if (getPluginItem((size_t)pId)) {
-		struct tm tm_struct;
-		time_t time_var;
-		char *timestamp = g_plugins[pId]->nextRunTimestamp;
-		if (strptime(timestamp,"%Y-%m-%d %H:%M:%S", &tm_struct)) {
-			time_var = mktime(&tm_struct);
-			if (time_var != -1) {
-				g_plugins[pId]->nextRun = time_var;
-				if (timeScheduler) {
-					rescheduleChecks();
-				}
-				writeLog("A nextRun timestamp was updated from udf-file.", 0, 0);
-			}
-			else {
-				writeLog("Could not update next run time stamp from udf-file.", 1, 0);
-			}
-		}
-		else {
-			writeLog("Error parsing nextRunTimestamp to t_time object in udf-file.", 1, 0);
-		}
-	}
-	return 0;
-}
-
-void parseExArgsCmd(char command[100]) {
-	const char* sNum;
-	char* cmdRun;
-	int num;
-
-	sNum = strtok(command, ";");
-	cmdRun = strtok(NULL, ";");
-
-	num = atoi(sNum);
-	runPluginCommand(num, cmdRun);
-}
-
-void setApiCmdFile(char * name, char * value) {
-        FILE * fp;
-        char filename[100] = "/opt/almond/api_cmd/";
-        char content[100];
-	snprintf(filename, sizeof(filename), "/opt/almond/api_cmd/%s.cmd", name);
-	int written = snprintf(content, sizeof(content), "%s\t%s", name, value);
-    	if (written < 0 || written >= sizeof(content)) {
-        	writeLog("Content too long or formatting error.", 2, 0);
-        	return;
-    	}
-        fp = fopen(filename, "w");
-	if (fp == NULL) {
-		perror("Failed to open command file.");
-		writeLog("Failed to open command file.", 2, 0);
-		return;
-	}
-        /*strncpy(content, name, sizeof(content)-1);
-        strcat(content, "\t");
-        strcat(content, value);*/
-        fprintf(fp, "%s\n",content);
-        fclose(fp);
-	fp = NULL;
-	writeLog("Command file written from API call.", 0, 0);
-}
-
-int runApiCmds(char * cmd) {
-        FILE * cmdfile;
-        char* token;
-        int columnCount = 0;
-        char line[100];
-        char columns[2][100];
-	char filename[PATH_MAX];
-
-	int written = snprintf(filename, sizeof(filename), "/opt/almond/api_cmd/%s", cmd);
-	if (written < 0 || (size_t)written >= sizeof(filename)) {
-		writeLog("Command filename too long", 1, 0);
-		return 2;
-	}
-        cmdfile = fopen(filename, "r");
-        if (cmdfile == NULL) {
-                perror("Failed to open file");
-		writeLog("Could not open command file.", 1, 0);
-                return 1;
-        }
-	while (fgets(line, sizeof(line), cmdfile)) {
-		char *saveptr = NULL;
-		token = strtok_r(line, "\t", &saveptr);
-		while (token != NULL) {
-			strncpy(columns[columnCount], token, sizeof(columns[columnCount]) - 1);
-			columns[columnCount][sizeof(columns[columnCount]) - 1] = '\0';
-			columnCount++;
-			token = strtok_r(NULL, "\t", &saveptr);
-		}
-		columnCount = 0;
-	}
-        fclose(cmdfile);
-	cmdfile = NULL;
-        if (strcmp(columns[0], "hostname") == 0) {
-		writeLog("Hostname will be updated in memory and config by API call.", 0, 0);
-                updateHostName(trim(columns[1]));
-		toggleHostName(trim(columns[1]));
-        }
-	else if (strcmp(columns[0], "kafkatag") == 0) {
-		if (kafka_tag == NULL) {
-			kafka_tag = malloc((strlen(columns[1]) + 1) * sizeof(char));
-                 	if (kafka_tag != NULL)
-				memset(kafka_tag, 0, strlen(columns[1]) + 1);
-		 	else {
-				 writeLog("Failed to allocate memory for variable 'kafka_tag'.", 1, 0);
-				 return 2;
-		 	}
-		}
-		int i = 0;
-		while (columns[1][i] != '\n' && columns[1][i] != '\0') {
-        		kafka_tag[i] = columns[1][i];
-        		i++;
-    		}
-    		kafka_tag[i] = '\0'; 
-                snprintf(infostr, infostr_size, "Kafka tag is set to '%s'", kafka_tag);
-		writeLog(infostr, 0, 0);
-	}
-	else if (strcmp(columns[0], "kafkatopic") == 0) {
-		if (kafka_topic == NULL) {
-			kafka_topic = malloc((strlen(columns[1]) + 1) * sizeof(char));
-			if (kafka_topic != NULL)
-				memset(kafka_topic, 0, strlen(columns[1]) + 1);
-			else {
-				writeLog("Failed to allocate memory for variable 'kafka_topic'.", 1, 0);
-				return 2;
-			}
-		}
-		int i = 0;
-		while (columns[1][i] != '\n' && columns[1][i] != '\0') {
-        		kafka_topic[i] = columns[1][i];
-        		i++;
-    		}
-    		kafka_topic[i] = '\0'; 
-		snprintf(infostr, infostr_size, "Kafka topic is set to '%s'.", kafka_topic);
-		if (useKafkaConfigFile) {
-			setKafkaTopic(kafka_topic);
-		}
-		writeLog(infostr, 0, 0);
-	}
-	else if (strcmp(columns[0], "jsonfilename") == 0) {
-		updateFileName(columns[1], 0);
-	}
-	else if (strcmp(columns[0], "metricsfilename") == 0) {
-		updateFileName(columns[1], 1);
-        }
-	else if (strcmp(columns[0], "execute") == 0) {
-		int id = atoi(columns[1]);
-		writeLog("Execute plugin from command file.", 0, 0);
-		//runPlugin(id, 0);
-                PluginItem *item = getPluginItem((size_t)id);
-        	if (item) {
-            		run_plugin(item);
-        	}
-		else {
-			printf("DEBUG: Failed to execute item id %d.\n", id);
-		}
-		if (timeScheduler) {
-			rescheduleChecks();
-		}
-	}
-	else if (strcmp(columns[0], "executeargs") == 0) {
-		writeLog("Execute plugin with added arguments from command file.", 0, 0);
-		parseExArgsCmd(columns[1]);
-		if (timeScheduler) {
-			rescheduleChecks();
-		}
-	}
-	else if (strcmp(columns[0], "metricsprefix") == 0) {
-                memset(metricsOutputPrefix, '\0', metricsoutputprefix_size);
-		size_t len = strlen(columns[1]);
-		for (int i = 0; i < (int)len; i++) {
-			if (columns[1][i] == '\n')
-				break;
-			else
-				metricsOutputPrefix[i] = columns[1][i];
-			if (columns[1][i] == '\0')
-				break;
-		}
-	        snprintf(infostr, infostr_size, "Metrics prefix is set to '%s'", metricsOutputPrefix);
-		writeLog(infostr, 0, 0);
-
-	}
-	else if (strcmp(columns[0], "update") == 0) {
-		writeLog("Ready to run updates from udf-file.", 0, 0);
-		updateValuesFromUdfFile(columns[1]);
-	}
-	else if (strcmp(columns[0], "scheduler") == 0) {
-		char* scheduler_type;
-		scheduler_type = malloc((size_t)strlen(columns[1])+1);
-		for (int i = 0; i < strlen(columns[1]); i++) {
-                        if (columns[1][i] == '\n')
-                                break;
-                        else
-                                scheduler_type[i] = columns[1][i];
-                        if (columns[1][i] == '\0')
-                                break;
-                }
-		if (strcmp(trim(scheduler_type), "external") == 0) {
-			external_scheduler = true;
-			writeLog("Almond scheduler type is set to external through command file.", 0, 0);
-		}
-		else {
-			external_scheduler = false;
-			writeLog("Almond scheduler type is set to internal after running command file.", 0, 0);
-		}
-		free(scheduler_type);
-	}
-	else if (strcmp(columns[0], "pushurl") == 0) {
-		if (push_url == NULL) {
-			push_url = malloc((strlen(columns[1]) + 1) * sizeof(char));
-                        if (push_url != NULL)
-                                memset(push_url, 0, strlen(columns[1]) + 1);
-                        else {
-                                writeLog("Failed to allocate memory for variable 'push_url'.", 1, 0);
-                                return 2;
-                        }
-                }
-		else {
-			size_t olen = sizeof(push_url);
-			memset(push_url, '\0', olen);
-		}
-		size_t len = strlen(columns[1]);
-                for (int i = 0; i < (int)len; i++) {
-                        if (columns[1][i] == '\n')
-                                break;
-                        else
-                                push_url[i] = columns[1][i];
-                        if (columns[1][i] == '\0')
-                                break;
-                }
-                snprintf(infostr, infostr_size, "Push url is set to '%s'", push_url);
-                writeLog(infostr, 0, 0);
-	}
-	if (remove(filename) == 0) {
-        	writeLog("Command file was deleted.", 0, 0);
-        }
-        else {
-                writeLog("Unable to delete command file. The command will run again!", 1, 0);
-        }
-        return 0;
-}
-
-int checkApiCmds() {
-    DIR *d;
-    struct dirent *entry;
-    const char *dirPath = "/opt/almond/api_cmd";  // Define your directory path
-
-    if (!(d = opendir(dirPath))) {
-        perror("Failed to open directory");
-        writeLog("Failed to open command file directory.", 1, 0);
-        return 1;
+    size_t capacity = pluginoutput_size + 64;
+    char *record = malloc(capacity);
+    if (!record) {
+        fclose(file);
+        return -1;
     }
 
-    while ((entry = readdir(d)) != NULL) {
-        size_t len = strlen(entry->d_name);
-        if (len < 4)
-            continue;
-
-        if (strcmp(entry->d_name + len - 4, ".cmd") != 0)
-            continue;
-
-        if (entry->d_type == DT_REG) {
-            runApiCmds(entry->d_name);
+    PluginItem *item = NULL;
+    int status;
+    while ((status = almond_read_record(file, record, capacity)) == 1) {
+        char *value = strchr(record, '\t');
+        if (!value) {
+            status = -1;
+            break;
         }
-        else if (entry->d_type == DT_UNKNOWN) {
-            char fullPath[PATH_MAX];
-            snprintf(fullPath, sizeof(fullPath), "%s/%s", dirPath, entry->d_name);
-            struct stat st;
-            if (stat(fullPath, &st) == 0 && S_ISREG(st.st_mode)) {
-                runApiCmds(entry->d_name);
+        *value++ = '\0';
+        value = trim(value);
+        if (strcmp(record, "item_id") == 0) {
+            int plugin_id;
+            item = almond_parse_int(value, 0, INT_MAX, &plugin_id) ?
+                getPluginItem((size_t)plugin_id) : NULL;
+            if (!item) {
+                status = -1;
+                break;
             }
+        } else if (item && strcmp(record, "item_lastruntimestamp") == 0) {
+            snprintf(item->lastRunTimestamp, sizeof item->lastRunTimestamp, "%s", value);
+        } else if (item && strcmp(record, "item_lastchangetimestamp") == 0) {
+            snprintf(item->lastChangeTimestamp, sizeof item->lastChangeTimestamp, "%s", value);
+        } else if (item && strcmp(record, "item_nextruntimestamp") == 0) {
+            struct tm next = {.tm_isdst = -1};
+            const char *end = strptime(value, "%Y-%m-%d %H:%M:%S", &next);
+            time_t timestamp = end && !*end ? mktime(&next) : (time_t)-1;
+            if (timestamp != (time_t)-1) {
+                item->nextRun = timestamp;
+                snprintf(item->nextRunTimestamp, sizeof item->nextRunTimestamp, "%s", value);
+            }
+        } else if (item && strcmp(record, "item_statuschanged") == 0) {
+            if (strcmp(value, "0") == 0 || strcmp(value, "1") == 0)
+                snprintf(item->statusChanged, sizeof item->statusChanged, "%s", value);
+        } else if (item && strcmp(record, "output_retcode") == 0) {
+            int code;
+            if (almond_parse_int(value, 0, 3, &code))
+                item->output.retCode = code;
+        } else if (item && strcmp(record, "output_retstring") == 0) {
+            replace_plugin_output(item, value);
         }
     }
-    closedir(d);
+    free(record);
+    fclose(file);
+    if (unlink(path) != 0 && errno != ENOENT)
+        writeLog("Could not remove the processed plugin update file.", 1, 0);
+    if (timeScheduler)
+        rescheduleChecks();
+    return status < 0 || !item ? -1 : 0;
+}
+
+static int replace_command_value(char **destination, const char *value)
+{
+    char *copy = strdup(value);
+    if (!copy)
+        return -1;
+    free(*destination);
+    *destination = copy;
     return 0;
 }
 
-void initConstants() {
-	logmessage = calloc(logmessage_size+1, sizeof(char));
-	if (logmessage == NULL) {
-                fprintf(stderr, "Failed to allocate memory [logmessage].\n");
+static int apply_api_command(const char *verb, char *value)
+{
+    value = trim(value);
+    if (!*value)
+        return -1;
+    if (strcmp(verb, "hostname") == 0) {
+        if (strlen(value) > hostname_size || toggleHostName(value) != 0)
+            return -1;
+        updateHostName(value);
+        return 0;
+    }
+    if (strcmp(verb, "kafkatag") == 0)
+        return replace_command_value(&kafka_tag, value);
+    if (strcmp(verb, "kafkatopic") == 0) {
+        if (replace_command_value(&kafka_topic, value) != 0)
+            return -1;
+        if (useKafkaConfigFile)
+            setKafkaTopic(kafka_topic);
+        return 0;
+    }
+    if (strcmp(verb, "jsonfilename") == 0 || strcmp(verb, "metricsfilename") == 0)
+        return updateFileName(value, strcmp(verb, "metricsfilename") == 0);
+    if (strcmp(verb, "execute") == 0 || strcmp(verb, "executeargs") == 0) {
+        char *command = NULL;
+        if (strcmp(verb, "executeargs") == 0) {
+            command = strchr(value, ';');
+            if (!command)
+                return -1;
+            *command++ = '\0';
+            command = trim(command);
+            if (!*command)
+                return -1;
         }
-        else {
-                strncpy(logmessage, "", logmessage_size+1);
-		logmessage[logmessage_size] = '\0';
-	}
-	if (isConstantsEnabled() > 0) {
-		getConstants();
-        }
-        /* Allocate this after overrides; bootstrap logging only needs fptr
-         * and logmessage, whose capacity getConstants() replaces atomically. */
-        logfile = calloc(logfile_size, sizeof(char));
-        if (logfile == NULL) {
-                fprintf(stderr, "Failed to allocate memory [logFile].\n");
-        }
-	confDir = malloc(confdir_size);
-	if (confDir != NULL) {
-		memset(confDir, 0, confdir_size);
-	}
-	dataDir = malloc(datadir_size);
-	if (dataDir != NULL)
-		memset(dataDir, '\0', datadir_size);
-	pluginDir = malloc(plugindir_size);
-	if (pluginDir != NULL)
-		memset(pluginDir, '\0', plugindir_size);
-	pluginDeclarationFile = malloc(plugindeclarationfile_size);
-	if (pluginDeclarationFile != NULL)
-		memset(pluginDeclarationFile, '\0', plugindeclarationfile_size);
-	jsonFileName = calloc(jsonfilename_size+1, sizeof(char));
-	if (jsonFileName == NULL) {
-                fprintf(stderr, "Failed to allocate memory [jsonFileName].\n");
-        }
-	else
-		snprintf(jsonFileName, jsonfilename_size+1, "%s", "monitor_data.json");
-	metricsFileName = calloc(metricsfilename_size+1, sizeof(char));
-	if (metricsFileName == NULL) {
-		fprintf(stderr, "Failed to allocate memory [metricsFileName].\n");
-	}
-	else
-		snprintf(metricsFileName, metricsfilename_size+1, "%s", "monitor.metrics");
-	/* Configuration can enable inventory after initialization. */
-	{
-		inventoryFileName = calloc(inventoryfilename_size+1, sizeof(char));
-		if (inventoryFileName == NULL) {
-			fprintf(stderr, "Failed to allocate memory [inventoryFileName].\n");
-		}
-		else
-			snprintf(inventoryFileName, inventoryfilename_size+1, "%s", "/opt/almond/data/inventory.json");
-	}
-	gardenerScript = calloc(gardenerscript_size+1, sizeof(char));
-	if (gardenerScript == NULL) {
-                fprintf(stderr, "Failed to allocate memory [gardenerScript].\n");
-        }
+        int id;
+        if (!almond_parse_int(trim(value), 0, INT_MAX, &id))
+            return -1;
+        PluginItem *item = getPluginItem((size_t)id);
+        if (!item)
+            return -1;
+        if (command)
+            runPluginCommand(id, command);
         else
-		snprintf(gardenerScript, gardenerscript_size+1, "%s", "/opt/almond/gardener.py");
-	storeDir = malloc(storedir_size);
-	if (storeDir == NULL) {
-		fprintf(stderr, "Failed to allocate memory [storeDir].\n");
-	}
-	else
-		memset(storeDir, '\0', storedir_size);
-	logDir = malloc(logdir_size);
-	if (logDir != NULL)
-		memset(logDir, '\0', logdir_size);
-	infostr = malloc((size_t)infostr_size * sizeof(char));
-	if (infostr == NULL) {
-		fprintf(stderr, "Failed to allocate memory [infostr].\n");
-	}
-	else
-		memset(infostr, '\0', (size_t)infostr_size * sizeof(char));
-	hostName = calloc(hostname_size+1, sizeof(char));
-	if (hostName == NULL) {
-		fprintf(stderr, "Failed to allocate memory [hostName].\n");
-	}
-	else
-		snprintf(hostName, hostname_size+1, "%s", "None");
-	fileName = malloc((size_t)filename_size * sizeof(char));
-	if (fileName == NULL) {
-		fprintf(stderr, "Failed to allocate memory [fileName].\n");
-	}
-	else
-		memset(fileName, '\0', (size_t)filename_size * sizeof(char));
-	metricsOutputPrefix = calloc(metricsoutputprefix_size+1, sizeof(char));
-	if (metricsOutputPrefix == NULL) {
-		fprintf(stderr, "Failed to allocate memory [metricsOutputPrefix].\n");
-	}
-	else
-		snprintf(metricsOutputPrefix, metricsoutputprefix_size+1, "%s", "almond");
-	dataFileName = malloc(datafilename_size);
-	memset(dataFileName, '\0', datafilename_size);
-	backupDirectory = malloc(backupdirectory_size);
-	memset(backupDirectory, '\0', backupdirectory_size);
-	newFileName = malloc(newfilename_size);
-	memset(newFileName, '\0', newfilename_size);
-	gardenerRetString = malloc((size_t)gardenermessage_size * sizeof(char));
-	memset(gardenerRetString, '\0', (size_t)(sizeof(char) * gardenermessage_size));
-	pluginCommand = malloc(plugincommand_size);
-	memset(pluginCommand, '\0', plugincommand_size);
-	pluginReturnString = malloc((size_t)pluginmessage_size * sizeof(char));
-	memset(pluginReturnString, '\0', (size_t)(pluginmessage_size * sizeof(char)));
-	storeName = malloc((size_t)storename_size * sizeof(char));
-	memset(storeName, '\0', (size_t)(sizeof(char) * storename_size));
-	//apiMessage = malloc(apimessage_size * sizeof(char));
-	checkCtMemoryAlloc();
+            run_plugin(item);
+        if (timeScheduler)
+            rescheduleChecks();
+        return 0;
+    }
+    if (strcmp(verb, "metricsprefix") == 0) {
+        if (strlen(value) > metricsoutputprefix_size)
+            return -1;
+        memcpy(metricsOutputPrefix, value, strlen(value) + 1);
+        return 0;
+    }
+    if (strcmp(verb, "update") == 0)
+        return updateValuesFromUdfFile(value);
+    if (strcmp(verb, "scheduler") == 0) {
+        if (strcmp(value, "external") != 0 && strcmp(value, "internal") != 0)
+            return -1;
+        external_scheduler = strcmp(value, "external") == 0;
+        return 0;
+    }
+    if (strcmp(verb, "pushurl") == 0)
+        return replace_command_value(&push_url, value);
+    return -1;
+}
+
+static int checkApiCmds(void)
+{
+    return almond_drain_commands(apply_api_command);
+}
+
+static void initConstants(void)
+{
+    logmessage = calloc(logmessage_size + 1, 1);
+    if (!logmessage) {
+        fprintf(stderr, "Could not allocate the startup log message buffer.\n");
+        exit(EXIT_FAILURE);
+    }
+    if (isConstantsEnabled() > 0)
+        getConstants();
+
+    logfile = calloc(logfile_size, 1);
+    confDir = calloc(confdir_size, 1);
+    dataDir = calloc(datadir_size, 1);
+    pluginDir = calloc(plugindir_size, 1);
+    pluginDeclarationFile = calloc(plugindeclarationfile_size, 1);
+    jsonFileName = calloc(jsonfilename_size + 1, 1);
+    metricsFileName = calloc(metricsfilename_size + 1, 1);
+    inventoryFileName = calloc(inventoryfilename_size + 1, 1);
+    gardenerScript = calloc(gardenerscript_size + 1, 1);
+    storeDir = calloc(storedir_size, 1);
+    logDir = calloc(logdir_size, 1);
+    infostr = calloc(infostr_size, 1);
+    hostName = calloc(hostname_size + 1, 1);
+    fileName = calloc(filename_size, 1);
+    metricsOutputPrefix = calloc(metricsoutputprefix_size + 1, 1);
+    dataFileName = calloc(datafilename_size, 1);
+    backupDirectory = calloc(backupdirectory_size, 1);
+    newFileName = calloc(newfilename_size, 1);
+    gardenerRetString = calloc(gardenermessage_size, 1);
+    pluginCommand = calloc(plugincommand_size, 1);
+    pluginReturnString = calloc(pluginmessage_size, 1);
+    storeName = calloc(storename_size, 1);
+    if (!logfile || !confDir || !dataDir || !pluginDir || !pluginDeclarationFile ||
+        !jsonFileName || !metricsFileName || !inventoryFileName || !gardenerScript ||
+        !storeDir || !logDir || !infostr || !hostName || !fileName ||
+        !metricsOutputPrefix || !dataFileName || !backupDirectory || !newFileName ||
+        !gardenerRetString || !pluginCommand || !pluginReturnString || !storeName) {
+        fprintf(stderr, "Could not allocate Almond startup buffers.\n");
+        exit(EXIT_FAILURE);
+    }
+    snprintf(jsonFileName, jsonfilename_size + 1, "%s", "monitor_data.json");
+    snprintf(metricsFileName, metricsfilename_size + 1, "%s", "monitor.metrics");
+    snprintf(inventoryFileName, inventoryfilename_size + 1, "%s", "/opt/almond/data/inventory.json");
+    snprintf(gardenerScript, gardenerscript_size + 1, "%s", "/opt/almond/gardener.py");
+    snprintf(hostName, hostname_size + 1, "%s", "None");
+    snprintf(metricsOutputPrefix, metricsoutputprefix_size + 1, "%s", "almond");
 }
 
 int getConstants() {
@@ -2608,8 +1897,6 @@ invalid:
 }
 
 void constructSocketMessage(const char* action, const char* message) {
-	/*int size = strlen(action) + strlen(message);
-	size += 11;*/
 	int needed = snprintf(NULL, 0, "{ \"%s\":\"%s\" }\n", action, message);
 	if (needed <  0) {
 		perror("[constructSocketMessage] snprintf");
@@ -2622,8 +1909,6 @@ void constructSocketMessage(const char* action, const char* message) {
 		writeLog("Memory allocation failed [constructSocketMessage:socket_message]", 2, 0);
         	return;
     	}
-	//else
-	//	memset(socket_message, '\0', (size_t)size * sizeof(char));
     	int written = snprintf(socket_message, (size_t)needed + 1, "{ \"%s\":\"%s\" }\n", action, message);
 	if (written != needed) {
 		writeLog("[constructSocketMessage] snprintf mismatch. This should not really ever happen.", 2, 0);
@@ -2648,43 +1933,39 @@ int directoryExists(const char *checkDir, size_t length) {
 }
 
 int getIdFromName(char *plugin_name) {
-	char* pluginName = NULL;
+	char *wanted = trim(plugin_name);
+	char *pluginName = malloc((size_t)pluginitemname_size + 1);
 	int retVal = -1;
 
+	if (pluginName == NULL) {
+		writeLog("Failed to allocate memory [getIdFromName:pluginName]", 2, 0);
+		return -1;
+	}
+	/* This is also called while an API request is served without the cycle mutex. */
+	pthread_mutex_lock(&mtx);
 	for (int i = 0; i < decCount; i++) {
-		pluginName = malloc((size_t)pluginitemname_size * sizeof(char)+1);
-		if (pluginName == NULL) {
-			fprintf(stderr, "Failed to allocate memory.\n");
-			writeLog("Failed to allocate memory [getIdFromName:pluginName]", 2, 0);
-			return -1;
-		}
-		else
-			memset(pluginName, '\0', (size_t)pluginitemname_size+1 * sizeof(char));
-                strncpy(pluginName, g_plugins[i]->name, pluginitemname_size);
-		pluginName[pluginitemname_size] = '\0';
+		snprintf(pluginName, (size_t)pluginitemname_size + 1, "%s", g_plugins[i]->name ? g_plugins[i]->name : "");
 		removeChar(pluginName, '[');
 		removeChar(pluginName, ']');
-		if (strcmp(trim(plugin_name), pluginName) == 0) {
+		if (strcmp(wanted, pluginName) == 0) {
 			retVal = g_plugins[i]->id;
 			break;
 		}
-		free(pluginName);
-		pluginName = NULL;
 	}
-	if (pluginName != NULL) {
-		free(pluginName);
-		pluginName = NULL;
-	}
-	return retVal +1;
+	pthread_mutex_unlock(&mtx);
+	free(pluginName);
+	return retVal + 1;
 }
 
-static char *dispatch_api_command(json_object *request, const char *jwt_user);
+static char *dispatch_api_command(json_object *request, const char *jwt_user,
+                                  bool *prometheus_response);
+static bool api_request_is_read_only(json_object *request);
 
 static void *apiThread(void *data)
 {
     int listener = (int)(intptr_t)data;
     if (almond_api_serve(listener, use_ssl ? ctx : NULL, socketclientmessage_size,
-                         VERSION, dispatch_api_command) != 0)
+                         VERSION, dispatch_api_command, api_request_is_read_only) != 0)
         writeLog("Almond API listener stopped after an error.", LOG_ERROR, 0);
 
     pthread_mutex_lock(&api_listener_lock);
@@ -2728,46 +2009,6 @@ void startApiSocket(void)
     writeLog("Almond API listener started.", LOG_INFO, 0);
 }
 
-void changeSetValue(int id, int newval) {
-	if (id > 10) {
-		if (newval > 0)
-			newval = 1;
-		else
-			newval = 0;
-	}
-	switch (id) {
-		case 1:
-			logPluginOutput = (newval > 0);
-			break;
-		case 2:
-			saveOnExit = (newval > 0);
-			break;
-		case 10:
-                        if ((newval < 1000) || (newval > 60000)) {
-				writeLog("API call is trying to set sleep to unsupported value.", 1, 0);
-				writeLog("Scheduler sleep value is unchanged.", 0, 0);
-			}
-			else
-				schedulerSleep = newval;
-			break;
-		case 11:
-			kafka_start_id = newval;
-			break;
-		case 12:
-			push_port = newval;
-			break;
-		case 13:
-			if (newval < 15) {
-				writeLog("API call is trying to set push interval to unsupported value.", 1, 0);
-				writeLog("Push interval value is unchanged.", 0, 0);
-			}
-			else
-				push_interval = newval;
-			break;
-		default:
-			writeLog("changeSetValue called with wrong index", 1, 0);
-	}
-}
 
 void setCollectorModule(int mode, char* value) {
 	bool setMode = false;
@@ -2813,46 +2054,14 @@ void setPluginOutput(int newval) {
 	logPluginOutput = (newval > 0);
 }
 
-int toggleQuickStart(int on) {
-	FILE * fPtr = NULL;
-	FILE * fTemp = NULL;
-	char * filename = NULL;
-	char * tempfile = NULL;
-
-	char buffer[1000];
-	char enable[30] = "scheduler.quickStart=1";
-	char disable[30] = "scheduler.quickStart=0";
-	filename = "/etc/almond/almond.conf";
-	tempfile = "/etc/almond/almond.temp";
-
-	fPtr = fopen(filename, "r");
-	fTemp = fopen(tempfile, "w");
-
-	if (fPtr == NULL || fTemp == NULL) {
-		writeLog("Could not update quick start value in configuration file. Read error.", 1, 0);
-		exit(EXIT_SUCCESS);
-	}
-
-	while ((fgets(buffer, 1000, fPtr)) != NULL){
-                char *pch = strstr(buffer, "quickStart");
-	       	if (pch) {
-			if (on > 0)	
-				fputs(enable, fTemp);
-			else
-				fputs(disable, fTemp);
-			fputs("\n", fTemp); 
-		}
-		else
-			fputs(buffer, fTemp);
-	}
-	fclose(fPtr);
-	fPtr = NULL;
-	fclose(fTemp);
-	fTemp = NULL;
-	remove(filename);
-	rename(tempfile, filename);
-	writeLog("Updated almond.conf file", 0, 0);
-	return 0;
+static int toggleQuickStart(int on)
+{
+    if (almond_write_config_value("scheduler.quickStart", on ? "1" : "0") != 0) {
+        writeLog("Could not save quick start setting.", 1, 0);
+        return -1;
+    }
+    quick_start = on != 0;
+    return 0;
 }
 
 static void prepare_socket_message(int id, int aflags)
@@ -2915,14 +2124,18 @@ static void prepare_socket_message(int id, int aflags)
 				constructSocketMessage("disable", "ClearDataCache is now disabled.");
                                 break;
                         case API_ENABLE_QUICKSTART:
-                                quick_start = true;
-				toggleQuickStart(1);
+                                if (toggleQuickStart(1) != 0) {
+                                    constructSocketMessage("return", "Error: Could not save quick start setting.");
+                                    break;
+                                }
                                 writeLog("Quick start enabled through API call.", 0, 0);
 				constructSocketMessage("enable", "Quick start is now enabled.");
                                 break;
                         case API_DISABLE_QUICKSTART:
-                                quick_start = false;
-				toggleQuickStart(0);
+                                if (toggleQuickStart(0) != 0) {
+                                    constructSocketMessage("return", "Error: Could not save quick start setting.");
+                                    break;
+                                }
                                 writeLog("Quick start disabled through API call.", 0, 0);
 				constructSocketMessage("disable", "Quick start is now disabled");
                                 break;
@@ -3126,7 +2339,6 @@ static void prepare_socket_message(int id, int aflags)
 				constructSocketMessage("return", "Error: Could not parse API call parameters.");
 				break;
                 	default:
-                        	//printf("The request did not trigger any action.\n");
 				constructSocketMessage("return", "The request id did not trigger any action.");
 		}
         }
@@ -3151,109 +2363,61 @@ static void parseClientMessage(json_object *jobj, int arr[], const char *jwt_use
         struct json_object *jaction, *jid, *jname,  *jflags;
         struct json_object *jargs, *jvalue, *jmode, *joption;
 	struct json_object *jtoken;
-        //char *value = NULL;
-        char action[13] = {0};
-        char sid[10] = {0};
-	char flags[10] = {0};
-	char args[100] = {0};
-	char sval[100] = {0};
-	char name[50] = {0};
-	char mode[10] = {0};
-
-	char token_user[API_AUDIT_USER_SIZE] = {0};
-	const char *audit_user = jwt_user;
-        int id = -1;
-	int aflags = 0;
-	int bExecute = 0;
-        api_action = 0;
-	args_set = 0;
-	jaction = getJsonValue(jobj, "action");
-        jid = getJsonValue(jobj, "id");
-	jname = getJsonValue(jobj, "name");
-	jflags = getJsonValue(jobj, "flags");
-	jargs = getJsonValue(jobj, "args");
-	jtoken = getJsonValue(jobj, "token");
-	jvalue = getJsonValue(jobj, "value");
-	jmode = getJsonValue(jobj, "mode");
-	joption = getJsonValue(jobj, "option");
-	if (jid != NULL) {
-        	//strncpy(sid, json_object_to_json_string_ext(jid, JSON_C_TO_STRING_PLAIN), 5);
-		snprintf(sid, sizeof(sid), "%s", json_object_to_json_string_ext(jid, JSON_C_TO_STRING_PLAIN));
-        	removeChar(sid, '"');
-	}
-	if (jaction != NULL) {
-        	//strncpy(action, json_object_to_json_string_ext(jaction, JSON_C_TO_STRING_SPACED | JSON_C_TO_STRING_PRETTY), 12);
-		snprintf(action, sizeof(action), "%s", json_object_to_json_string_ext(jaction, JSON_C_TO_STRING_SPACED | JSON_C_TO_STRING_PRETTY));
-        	removeChar(action, '"');
-	}
-	if (jname != NULL) {
-		//strncpy(name, json_object_to_json_string_ext(jname, JSON_C_TO_STRING_SPACED | JSON_C_TO_STRING_PRETTY), 50);
-		snprintf(name, sizeof(name), "%s", json_object_to_json_string_ext(jname, JSON_C_TO_STRING_SPACED | JSON_C_TO_STRING_PRETTY));
-		removeChar(name, '"');
-	}
-	if (jmode != NULL) {
-		//strncpy(mode, json_object_to_json_string_ext(jmode, JSON_C_TO_STRING_SPACED | JSON_C_TO_STRING_PRETTY), 5);
-		snprintf(mode, sizeof(mode), "%s", json_object_to_json_string_ext(jmode, JSON_C_TO_STRING_SPACED | JSON_C_TO_STRING_PRETTY));
-		removeChar(mode, '"');
-	}
-        if (jflags != NULL) {
-		//strncpy(flags, json_object_to_json_string_ext(jflags, JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_PRETTY), 10);
-		snprintf(flags, sizeof(flags), "%s", json_object_to_json_string_ext(jflags, JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_PRETTY));
-		removeChar(flags, '"');
-		if (strcmp(trim(flags), "verbose") == 0) {
-			aflags = 1;
-		}
-		else if (strcmp(trim(flags), "dry") == 0) {
-			aflags = API_DRY_RUN;
-			api_action = API_DRY_RUN;
-		}
-		else if (strcmp(trim(flags), "all") == 0) {
-			aflags = 10;
-		}
-		else if (strcmp(trim(flags), "soft") == 0) {
-                        aflags = 200;
-        	}
-		else if (strcmp(trim(flags), "hard") == 0) {
-			aflags = 205;
-		}
-		else aflags = 0;
-	}
-	if (jargs != NULL) {
-		//strncpy(args, json_object_to_json_string_ext(jargs, JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_PRETTY), 100);
-		snprintf(args, sizeof(args), "%s", json_object_to_json_string_ext(jargs, JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_PRETTY));
-		removeChar(args, '"');
-		if (aflags > 199) {
-			if (joption != NULL) {
-				// Make customMonitorVals atomic
-				char option[25] = {0};
-				snprintf(option, sizeof(option), "%s", json_object_to_json_string_ext(joption, JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_PRETTY));
-				removeChar(option, '"');
-				if (customMonitorVals != NULL) {
-					free(customMonitorVals);
-					customMonitorVals = NULL;
-				}
-				size_t cmv_size = sizeof(args) + sizeof(option);
-				customMonitorVals = malloc(cmv_size);
-				snprintf(customMonitorVals, cmv_size, "%s;%s", args, option);
-				aflags++;
-			} 
-			else {
-				printf("DEBUG: [parseClientMessage] joption == NULL\n");
-			}
-		}
-		args_set++;
-	}
-	else args_set = 0;
-	if (jvalue != NULL) {
-		//strncpy(sval, json_object_to_json_string_ext(jvalue, JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_PRETTY), 100);
-		snprintf(sval, sizeof(sval), "%s", json_object_to_json_string_ext(jvalue, JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_PRETTY));
-		removeChar(sval, '"');
-	}
+    char action[32] = {0};
+    char sid[32] = {0};
+    char flags[16] = {0};
+    char args[1024] = {0};
+    char sval[1024] = {0};
+    char name[256] = {0};
+    char mode[16] = {0};
+    char option[256] = {0};
+    char token_user[API_AUDIT_USER_SIZE] = {0};
+    const char *audit_user = jwt_user;
+    int id = -1;
+    int aflags = 0;
+    api_action = 0;
+    args_set = 0;
+    jaction = getJsonValue(jobj, "action");
+    jid = getJsonValue(jobj, "id");
+    jname = getJsonValue(jobj, "name");
+    jflags = getJsonValue(jobj, "flags");
+    jargs = getJsonValue(jobj, "args");
+    jtoken = getJsonValue(jobj, "token");
+    jvalue = getJsonValue(jobj, "value");
+    jmode = getJsonValue(jobj, "mode");
+    joption = getJsonValue(jobj, "option");
+    if (!almond_copy_json_field(jaction, action, sizeof action) ||
+        !almond_copy_json_field(jid, sid, sizeof sid) ||
+        !almond_copy_json_field(jname, name, sizeof name) ||
+        !almond_copy_json_field(jflags, flags, sizeof flags) ||
+        !almond_copy_json_field(jargs, args, sizeof args) ||
+        !almond_copy_json_field(jvalue, sval, sizeof sval) ||
+        !almond_copy_json_field(jmode, mode, sizeof mode) ||
+        !almond_copy_json_field(joption, option, sizeof option)) {
+        api_action = API_ERROR;
+        return;
+    }
+    if (strcmp(trim(flags), "verbose") == 0)
+        aflags = 1;
+    else if (strcmp(trim(flags), "dry") == 0)
+        aflags = API_DRY_RUN;
+    else if (strcmp(trim(flags), "all") == 0)
+        aflags = 10;
+    else if (strcmp(trim(flags), "soft") == 0)
+        aflags = API_MONITOR_SOFT;
+    else if (strcmp(trim(flags), "hard") == 0)
+        aflags = API_MONITOR_HARD;
+    if (aflags == API_DRY_RUN && strcmp(trim(action), "run") != 0 &&
+        strcmp(action, "execute") != 0) {
+        api_action = API_ERROR;
+        return;
+    }
+    bool have_args = jargs != NULL;
 	if (!audit_user && authenticate_api_token("/etc/almond/tokens", jtoken,
 	                                         token_user, sizeof(token_user))) {
 		audit_user = token_user;
 	}
-	bExecute = audit_user != NULL;
+	bool bExecute = audit_user != NULL;
         if ((strcmp(trim(action), "read") == 0) || (strcmp(trim(action), "get") == 0)) {
 		if (aflags == 10) {
 			api_action = API_READ_ALL;
@@ -3263,15 +2427,27 @@ static void parseClientMessage(json_object *jobj, int arr[], const char *jwt_use
 		}
         }
 	else if (strcmp(trim(action), "monitor") == 0) {
-		api_action = API_MONITOR;
+        if (aflags == API_MONITOR_HARD && !bExecute)
+            api_action = API_DENIED;
+        else {
+            api_action = API_MONITOR;
+            if (jargs && joption && (aflags == API_MONITOR_HARD || aflags == API_MONITOR_SOFT)) {
+                if (asprintf(&customMonitorVals, "%s;%s", args, option) < 0) {
+                    customMonitorVals = NULL;
+                    api_action = API_ERROR;
+                    return;
+                }
+                aflags = aflags == API_MONITOR_HARD ? API_MONITOR_HARD_VALUE : API_MONITOR_SOFT_VALUE;
+            }
+        }
 	}
         else if ((strcmp(trim(action), "execute") == 0)|| (strcmp(trim(action), "run") == 0)) {
 		if (bExecute > 0) {
                         if (strcmp(trim(name), "gardener") == 0) {
-                                api_action = API_EXECUTE_GARDENER;
+                                api_action = aflags == API_DRY_RUN ? API_ERROR : API_EXECUTE_GARDENER;
                         }
-                        else if (api_action != API_DRY_RUN)
-                                api_action = API_RUN;
+                        else
+                            api_action = aflags == API_DRY_RUN ? API_DRY_RUN : API_RUN;
                 }
                 else api_action = API_DENIED;
         }
@@ -3295,11 +2471,16 @@ static void parseClientMessage(json_object *jobj, int arr[], const char *jwt_use
 			api_action = API_GET_INVENTORY;
 	}
         else if (strcmp(trim(action), "maintenance") == 0) {
+        if (!bExecute) {
+            api_action = API_DENIED;
+            return;
+        }
                 if (jid == NULL) {
                 	id = getIdFromName(trim(name));
                 }
                 else {
-			id = atoi(sid);
+			if (!almond_parse_int(trim(sid), 1, INT_MAX, &id))
+                id = -1;
 		}
 		if (id <= 0 || id > g_plugin_count) {
 			api_action = API_ERROR;
@@ -3406,131 +2587,57 @@ static void parseClientMessage(json_object *jobj, int arr[], const char *jwt_use
 	else if ((strcmp(trim(action), "set") == 0) || (strcmp(trim(action), "setvar") == 0)) {
 		if (bExecute != 0) {
 			pthread_mutex_lock(&update_mtx);
-			//printf("DEBUG: sval = %s\n", trim(sval));
-			if (strcmp(trim(name), "pluginoutput") == 0) {
-				int val = atoi(trim(sval));
-				setPluginOutput(val);
-				changeSetValue(1, val);
-				api_action = API_SET_PLUGINOUTPUT;
-			}
-			else if (strcmp(trim(name), "saveonexit") == 0) {
-				int val = atoi(trim(sval));
-				changeSetValue(2, val);
-				api_action = API_SET_SAVEONEXIT;
-			}
-			else if (strcmp(trim(name), "sleep") == 0) {
-				int val = atoi(trim(sval));
-				changeSetValue(10, val);
-				api_action = API_SET_SLEEP;
-			}
-			else if (strcmp(trim(name), "kafkatag") == 0) {
-				setApiCmdFile("kafkatag", trim(sval));
-				writeLog("A command file for changing kafkatag has been created.", 0, 0);
-				api_action = API_SET_KAFKATAG;
-			}
-			else if (strcmp(trim(name), "kafkatopic") == 0) {
-				setApiCmdFile("kafkatopic", trim(sval));
-				writeLog("A command file for changing Kafka topic name has been created.", 0, 0);
-				api_action = API_SET_KAFKATOPIC;
-			}
-			else if (strcmp(trim(name), "jsonfilename") == 0) {
-				setApiCmdFile("jsonfilename", trim(sval));
-				writeLog("A command file for changing json export file name has been created.", 0, 0);
-				api_action = API_SET_JSONFILENAME;
-			}
-			else if (strcmp(trim(name), "metricsfilename") == 0) {
-				setApiCmdFile("metricsfilename", trim(sval));
-				writeLog("A command file for changing metrics file name has been created.", 0, 0);
-				api_action = API_SET_METRICSFILENAME;
-			}
-			else if (strcmp(trim(name), "pushurl") == 0) {
-				setApiCmdFile("pushurl", trim(sval));
-				writeLog("A command file for changing push url has been created.", 0, 0);
-				api_action = API_SET_PUSH_URL;
-			}
-			else if (strcmp(trim(name), "pushport") == 0) {
-				int val = atoi(trim(sval));
-				changeSetValue(12, val);
-				api_action = API_SET_PUSH_PORT;
-			}
-			else if (strcmp(trim(name), "pushinterval") == 0) {
-				int val = atoi(trim(sval));
-				changeSetValue(13, val);
-				api_action = API_SET_PUSH_INTERVAL;
-			}
-			else if (strcmp(trim(name), "kafkastartid") == 0) {
-				int val = atoi(trim(sval));
-				if (val > 0) {
-					changeSetValue(11, val);
-                                	snprintf(infostr, infostr_size, "Kafka start id is set to '%d'", val);
-                                	writeLog("Kafka start id is toggled through API call.", 0, 0);
-                                	writeLog(trim(infostr), 0, 0);
-				}
-				else {
-					snprintf(infostr, infostr_size, "Could not set Kafka start id to '%s'", sval);
-					writeLog("Kafka start id was toggled through API call.", 0, 0);
-					writeLog(trim(infostr), 1, 0);
-				}
-				api_action = API_SET_KAFKA_START_ID;
-                        }
-			else if (strcmp(trim(name), "hostname") == 0) {
-				char* newname = malloc(256);
-				if (!newname) {
-					perror("Failed to allocate memory");
-					exit(EXIT_FAILURE);
-				}
-				else
-					memset(newname, '\0', 256);
-				strncpy(newname, trim(sval), strlen(sval));
-				snprintf(infostr,  infostr_size, "Virtal hostname set to '%s'", newname);
-				writeLog("Hostname (virtual) is toggled through API call.", 1, 0);
-				writeLog(trim(infostr), 1, 0);
-				free(newname);
-				setApiCmdFile("hostname", trim(sval));
-				api_action = API_SET_HOSTNAME;
-			}
-			else if (strcmp(trim(name), "metricsprefix") == 0) {
-				char* newname = malloc(31);
-				if (!newname) {
-					writeLog("Could not allocate memory [parseClientMessage:metricsprefix->newname]\n", 1, 0);
-					exit(EXIT_FAILURE);
-				}
-				else
-					memset(newname, '\0', 31);
-				strncpy(newname, trim(sval), strlen(sval));
-				free(newname);
-				setApiCmdFile("metricsprefix", trim(sval));
-				api_action = API_SET_METRICSPREFIX;
-			}
-			else if (strcmp(trim(name), "scheduler") == 0) {
-				char* s_type = malloc(9);
-				if (!s_type) {
-					writeLog("Could not allocate memory[parseClientMessage: scheduler_type]\n", 1, 0);
-					exit(EXIT_FAILURE);
-				}
-				else
-					memset(s_type, '\0', 9);
-				strncpy(s_type, trim(sval), strlen(sval));
-				if (strcmp(s_type, "external") == 0) {
-					writeLog("External scheduler activated. Almond scheduler is now inactive.", 1, 0);
-					setApiCmdFile("scheduler", "external");
-					api_action = API_SET_SCHEDULER_TYPE;
-				}
-				else if (strcmp(s_type, "internal") == 0) {
-					writeLog("Almond scheduler now activated through API call.", 0, 0);
-					setApiCmdFile("scheduler", "internal");
-					api_action = API_SET_SCHEDULER_TYPE;
-				}
-				else {
-					writeLog("Failed to change scheduler type. Unrecognized value supplied.", 1, 0);
-					api_action = -1;
-				}
-				free(s_type);
-			}
-			else {
-				api_action = -1;
-			}
-			pthread_mutex_unlock(&update_mtx);
+            const char *key = trim(name);
+            const char *value = trim(sval);
+            int number;
+            api_action = API_ERROR;
+            if (strcmp(key, "pluginoutput") == 0 && almond_parse_int(value, 0, 1, &number)) {
+                setPluginOutput(number);
+                api_action = API_SET_PLUGINOUTPUT;
+            } else if (strcmp(key, "saveonexit") == 0 && almond_parse_int(value, 0, 1, &number)) {
+                saveOnExit = number != 0;
+                api_action = API_SET_SAVEONEXIT;
+            } else if (strcmp(key, "sleep") == 0 && almond_parse_int(value, 1000, 60000, &number)) {
+                schedulerSleep = number;
+                api_action = API_SET_SLEEP;
+            } else if (strcmp(key, "pushport") == 0 && almond_parse_int(value, 0, 65535, &number)) {
+                push_port = number;
+                api_action = API_SET_PUSH_PORT;
+            } else if (strcmp(key, "pushinterval") == 0 && almond_parse_int(value, 15, INT_MAX, &number)) {
+                push_interval = number;
+                api_action = API_SET_PUSH_INTERVAL;
+            } else if (strcmp(key, "kafkastartid") == 0 && almond_parse_int(value, 1, INT_MAX - MAX_PLUGINS, &number)) {
+                kafka_start_id = (unsigned int)number;
+                api_action = API_SET_KAFKA_START_ID;
+            } else {
+                int queued_action = 0;
+                if (strcmp(key, "jsonfilename") == 0 && valid_export_filename(value, 0))
+                    queued_action = API_SET_JSONFILENAME;
+                else if (strcmp(key, "metricsfilename") == 0 && valid_export_filename(value, 1))
+                    queued_action = API_SET_METRICSFILENAME;
+                else if (strcmp(key, "pushurl") == 0)
+                    queued_action = API_SET_PUSH_URL;
+                else if (strcmp(key, "hostname") == 0 && strlen(value) <= hostname_size)
+                    queued_action = API_SET_HOSTNAME;
+                else if (strcmp(key, "metricsprefix") == 0 && strlen(value) <= metricsoutputprefix_size)
+                    queued_action = API_SET_METRICSPREFIX;
+                else if (strcmp(key, "scheduler") == 0 &&
+                         (strcmp(value, "external") == 0 || strcmp(value, "internal") == 0))
+                    queued_action = API_SET_SCHEDULER_TYPE;
+                else if (strcmp(key, "kafkatag") == 0)
+                    queued_action = API_SET_KAFKATAG;
+                else if (strcmp(key, "kafkatopic") == 0)
+                    queued_action = API_SET_KAFKATOPIC;
+                if (queued_action) {
+                    if (setApiCmdFile(key, value) == 0)
+                        api_action = queued_action;
+                    else {
+                        constructSocketMessage("return", "Error: Could not queue API command.");
+                        api_action = 0;
+                    }
+                }
+            }
+            pthread_mutex_unlock(&update_mtx);
 		}
 		else {
 			writeLog("API action was denied. Wrong or no token supplied.", 1, 0);
@@ -3628,69 +2735,38 @@ static void parseClientMessage(json_object *jobj, int arr[], const char *jwt_use
         else {
                 api_action = 0;
         }
-        if (api_action > 0) {
-                id = atoi(sid);
-                if (id == 0) {
-			if (jname != NULL) {
-				id = getIdFromName(name);
-				if (id == -1) {
-					// Some api action does not need name
-					if (api_action > API_NAME_END && api_action < API_NAME_START) {
-						snprintf(infostr, infostr_size, "Try to run API command with name '%s', which does not exist.", name);
-                                        	writeLog(trim(infostr), 1, 0);
-						api_action = 0;
-						return;
-					}
-					else {
-						return;
-					}
-				}
-			}	
-			else {
-				writeLog("Received a bad json-request. API call is aborted.", 1, 0);
-				api_action = 0;
-                        	return;
-			}
-			if (id < 0) {
-				writeLog("Could not get id from name. This might cause strange things to happen. Aborting API call.", 1, 0);
-				api_action = 0;
-				return;
-			}
-                }
-                id--;
-                const bool targets_plugin = api_action == API_READ || api_action == API_MONITOR ||
-                    api_action == API_RUN || api_action == API_EXECUTE_AND_READ ||
-                    api_action == API_DRY_RUN || api_action == API_SET_MAINTENANCE_STATUS;
-                const int audit_id = targets_plugin && id >= 0 && id < decCount ? id + 1 : 0;
-                audit_api_request(audit_user, jwt_user != NULL, api_action, audit_id);
-		if (args_set > 0 && (api_action == API_RUN || api_action == API_DRY_RUN || api_action == API_EXECUTE_AND_READ || api_action == API_MONITOR)) {
-			size_t arg_len = strlen(args) + 1;
-			api_args = malloc(arg_len);
-			if (api_args == NULL) {
-				fprintf(stderr, "Could not allocate memory.\n");
-				writeLog("Could not allocate memory [parseClientMessage:api_args]", 2, 0);
-				api_action = 0;
-				return;
-			}
-			else
-				memset(api_args, '\0', (size_t)strlen(args)+1 * sizeof(char));
-			//size_t len = strlen(args)+ 1;
-			/*strncpy(api_args, args, len-1);
-			api_args[len-1] = '\0';*/
-			//snprintf(api_args, len, "%s", args);
-			snprintf(api_args, arg_len, "%s", args);
-			if (api_action != API_MONITOR) {
-				runPluginArgs(id, aflags, api_action);
-				if (timeScheduler) {
-					rescheduleChecks();
-				}
-				free(api_args);
-				api_args = NULL;
-			}
-		}
+    if (api_action <= 0)
+        return;
+
+    bool targets_plugin = api_action == API_READ || api_action == API_MONITOR ||
+        api_action == API_RUN || api_action == API_EXECUTE_AND_READ ||
+        api_action == API_DRY_RUN || api_action == API_SET_MAINTENANCE_STATUS;
+    if (targets_plugin && api_action != API_SET_MAINTENANCE_STATUS) {
+        if (jid && !almond_parse_int(trim(sid), 0, INT_MAX, &id)) {
+            api_action = API_ERROR;
+            return;
         }
-	arr[0] = id;
-	arr[1] = aflags;
+        if ((!jid || id == 0) && jname)
+            id = getIdFromName(name);
+    }
+    int audit_id = targets_plugin && id > 0 && id <= decCount ? id : 0;
+    audit_api_request(audit_user, jwt_user != NULL, api_action, audit_id);
+
+    int plugin_index = id > 0 ? id - 1 : -1;
+    if (have_args && (api_action == API_RUN || api_action == API_DRY_RUN ||
+                      api_action == API_EXECUTE_AND_READ)) {
+        api_args = strdup(args);
+        if (!api_args) {
+            api_action = API_ERROR;
+            return;
+        }
+        args_set = 1;
+        runPluginArgs(plugin_index, aflags, api_action);
+        if (timeScheduler)
+            rescheduleChecks();
+    }
+    arr[0] = plugin_index;
+    arr[1] = aflags;
 }
 
 SSL_CTX *create_context() {
@@ -3718,9 +2794,15 @@ void configure_context(SSL_CTX *ctx) {
         	ERR_print_errors_fp(stderr);
         	exit(EXIT_FAILURE);
     	}
-	/*if (!SSL_CTX_use_certificate_chain_file(ctx, "almonds.crt"))
-        	ERR_print_errors_fp(stderr);*/
-	SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+	SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+	/* Client certificates are required only when a CA is configured. */
+	if (almondClientCA != NULL) {
+		if (SSL_CTX_load_verify_locations(ctx, almondClientCA, NULL) != 1) {
+			ERR_print_errors_fp(stderr);
+			exit(EXIT_FAILURE);
+		}
+		SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+	}
 
     	if(!SSL_CTX_check_private_key(ctx)) {
         	fprintf(stderr, "Private key does not match the certificate public key\n");
@@ -3735,24 +2817,12 @@ int initSocket () {
                 writeLog("Could not initiate socket.", 2, 0);
                 return -1;
         }
-	/*int flags = fcntl(server_fd, F_GETFL, 0);
-	if (flags == -1) {
-    		perror("fcntl F_GETFL failed");
-    		writeLog("Failed to get socket flags.", 2, 0);
-    		return -1;
-	}
-	if (fcntl(server_fd, F_SETFL, flags | O_NONBLOCK) == -1) {
-    		perror("fcntl F_SETFL failed");
-    		writeLog("Failed to set socket to non-blocking.", 2, 0);
-    		return -1;
-	}*/
         if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt,sizeof(opt))) {
                 perror("setsockopt");
                 writeLog("Setsockopt failed.", 2, 0);
                 return -1;
         }
 	bzero((char *)&address, sizeof(address));
-	//memset(&address, 0, sizeof(address);
         address.sin_family = AF_INET;
         address.sin_addr.s_addr = INADDR_ANY;
         if (local_port == ALMOND_API_PORT)
@@ -3775,24 +2845,51 @@ int initSocket () {
         return socket_is_ready;
 }
 
-static char *dispatch_api_command(json_object *request, const char *jwt_user)
+/* Requests that only read state can be served without waiting for a plugin cycle. */
+static bool api_request_is_read_only(json_object *request)
+{
+    char action[32] = {0};
+    char flags[16] = {0};
+    if (!almond_copy_json_field(getJsonValue(request, "action"), action, sizeof action) ||
+        !almond_copy_json_field(getJsonValue(request, "flags"), flags, sizeof flags))
+        return false;
+    trim(action);
+    trim(flags);
+    static const char *const readers[] = {
+        "read", "get", "metrics", "getm", "inventory", "getvar", "almond"
+    };
+    for (size_t i = 0; i < sizeof readers / sizeof readers[0]; ++i) {
+        if (strcmp(action, readers[i]) == 0)
+            return true;
+    }
+    return strcmp(action, "monitor") == 0 && strcmp(flags, "hard") != 0;
+}
+
+static char *dispatch_api_command(json_object *request, const char *jwt_user,
+                                  bool *prometheus_response)
 {
     struct AlmondApiCommandState state = {0};
-    pthread_mutex_lock(&plugin_cycle_mutex);
-    pthread_mutex_lock(&mtx);
-    while (plugin_workers)
-        pthread_cond_wait(&plugin_workers_idle, &mtx);
-    pthread_mutex_unlock(&mtx);
-    if (!is_stopping) {
+    bool read_only = api_request_is_read_only(request);
+    if (!read_only) {
+        pthread_mutex_lock(&plugin_cycle_mutex);
+        pthread_mutex_lock(&mtx);
+        while (plugin_workers)
+            pthread_cond_wait(&plugin_workers_idle, &mtx);
+        pthread_mutex_unlock(&mtx);
+    }
+    if (!almond_stop_requested()) {
         int params[2] = {-1, 0};
         almond_api_command_state = &state;
         parseClientMessage(request, params, jwt_user);
-        prepare_socket_message(params[0], params[1]);
+        if (!state.response)
+            prepare_socket_message(params[0], params[1]);
         almond_api_command_state = NULL;
     }
-    pthread_mutex_unlock(&plugin_cycle_mutex);
+    if (!read_only)
+        pthread_mutex_unlock(&plugin_cycle_mutex);
     free(state.arguments);
     free(state.monitor_values);
+    *prometheus_response = state.prometheus_response;
     return state.response;
 }
 
@@ -3813,7 +2910,6 @@ void closejsonfile() {
 
 
 	if (saveOnExit == false) {
-		//printf("\nDEBUG: Save on exit. Remove %s\n", dataFileName);
 		remove(dataFileName);
 	}
 	else {
@@ -3912,17 +3008,14 @@ void free_constants() {
 	safe_free_str(&pluginReturnString);
 	safe_free_str(&storeName);
 	safe_free_str(&schemaRegistryUrl);
-	//safe_free_str(&client_message);
 	safe_free_str(&kafkaConfigFile);
 	safe_free_str(&push_url);
         safe_free_str(&iam_issuer);
 	safe_free_str(&iam_public_key_file);
 	safe_free_str(&iam_aud);
 	
-	//safe_free_str(&logmessage);
 	writeLog("All constants freed from memory.", 0, 0);
 }
-
 
 
 void free_all_plugins(void)
@@ -3932,9 +3025,6 @@ void free_all_plugins(void)
 
 void free_structures(int numOfS) {
 	free_all_plugins();
-	/*if (scheduler != NULL) {
-		free(scheduler);
-	}*/
 }
 
 void freemem() {
@@ -3970,13 +3060,6 @@ void freemem() {
                 free(update_g_plugins);
 		update_g_plugins = NULL;
 	}
-	/*if (update_outputs != NULL) {
-		for (int i=0; i < update_output_size; i++) {
-			free(update_outputs[i].retString);
-			update_outputs[i].retString = NULL;
-		}
-		free(update_outputs);
-	}*/
 }
 
 void destroy_mutexes() {
@@ -3989,23 +3072,6 @@ void sig_exit_app() {
 	closeSocket();
 	shutdown_phase = 1;
         flushLog();
-	printf("\nClosing ");
-	for (int i = 0; i < 6; i++) {
-		printf("%i ", i+1);
-		fflush(stdout);
-		sleep(1);
-	}
-	writeLog("Almond says goodbye.", 0, 0);
-        closejsonfile();
-        //int try_count = 0;
-        /*while (thread_counter > 0) {
-                writeLog("Waiting for threads to finish...", 0, 0);
-                fflush(fptr);
-                sleep(2);
-                printf("There are %i threads waiting to finish.\n", thread_counter);
-                try_count++;
-                if (try_count >= max_try) break;
-        }*/
 	/* Worker threads are detached; threadIds contains 0/1 status flags,
 	 * NOT pthread_t handles. Joining these values was invalid. Give
 	 * outstanding workers time to finish before freeing their state. */
@@ -4030,7 +3096,10 @@ void sig_exit_app() {
 		 * detached workers; the OS reclaims the remaining allocations. */
 		_Exit(EXIT_FAILURE);
 	}
-	/* Do not close the log while counted workers can still write to it. */
+	heal_free();
+	closejsonfile();
+	writeLog("Almond says goodbye.", 0, 0);
+	/* All counted daemon workers have finished. */
 	shutdown_phase = 2;
 	closeLog();
         almond_api_free_metadata();
@@ -4052,7 +3121,6 @@ void sig_exit_app() {
 	}
 	jwt_shutdown();
         free_constants();
-        //free(threadIds);
         freemem();
 
 	destroy_mutexes();
@@ -4066,80 +3134,6 @@ void sig_exit_app() {
         printf("\nExiting application.\n");
 }
 
-void install_signals(void) {
-	struct sigaction sa;
-    	memset(&sa, 0, sizeof(sa));
-    	sa.sa_handler = sig_handler;
-    	sigemptyset(&sa.sa_mask);
-	sa.sa_flags = SA_RESTART | SA_ONSTACK;;
-	/*sigemptyset(&signal_set);
-        sigaddset(&signal_set, SIGINT);
-    	sigaddset(&signal_set, SIGTERM);
-    	pthread_sigmask(SIG_BLOCK, &signal_set, NULL);*/
-    	sigaction(SIGINT,  &sa, NULL);
-    	sigaction(SIGTERM, &sa, NULL);
-}
-
-void sig_handler(int sig){
-	/* This is normally invoked by the synchronous signal-waiter thread,
-	 * not asynchronously by the kernel. Keep it free of I/O nonetheless. */
-	if (__atomic_exchange_n(&already_exiting, 1, __ATOMIC_ACQ_REL))
-		return;
-	shutdown_reason = (sig == SIGINT ? SR_SIGINT
-        	: sig == SIGTERM ? SR_SIGTERM
-                : SR_NORMAL);
-	__atomic_store_n(&shutdown_requested, 1, __ATOMIC_RELEASE);
-	/* Initialization must complete even when a signal arrives early. */
-	if (__atomic_load_n(&initialization_complete, __ATOMIC_ACQUIRE))
-		is_stopping = 1;
-    	/*switch (sigl) {
-        	case SIGINT:
-			shutdown_reason = SR_SIGINT;
-			break;
-		case SIGKILL:
-			shutdown_reason = SR_SIGKILL;
-			break;
-		case SIGTERM:
-			shutdown_reason = SR_SIGTERM;
-			break;
-		case SIGSTOP:
-			shutdown_reason = SR_SIGSTOP;
-			break;
-    	}*/
-	/* Only signal-safe state changes here. Closing the shared socket from
-	 * a signal handler can race with the API listener or shutdown. */
-}
-
-/* This thread starts before init_system(), after SIGINT/SIGTERM have been
- * blocked in main. All subsequently created threads inherit that mask.
- * sigwait() consumes the terminal signal without interrupting initialization. */
-static void *wait_for_shutdown_signal(void *unused) {
-	(void)unused;
-	sigset_t signals;
-	sigemptyset(&signals);
-	sigaddset(&signals, SIGINT);
-	sigaddset(&signals, SIGTERM);
-	int received = 0;
-	int rc = sigwait(&signals, &received);
-	if (rc != 0) {
-		fprintf(stderr, "Almond: sigwait failed: %s\n", strerror(rc));
-		return NULL;
-	}
-
-	/* Remember whether this signal arrived before initialization completed.
-	 * This also lets main join the waiter before freeing process state. */
-	int during_initialization =
-		!__atomic_load_n(&initialization_complete, __ATOMIC_ACQUIRE);
-	__atomic_store_n(&shutdown_signal_waiter_received, 1, __ATOMIC_RELEASE);
-	sig_handler(received);
-	if (during_initialization) {
-		static const char notice[] =
-			"\nSignal caught. Waiting for initialization to finish before shutting down.\n";
-		ssize_t written = write(STDERR_FILENO, notice, sizeof(notice) - 1);
-		(void)written;
-	}
-	return NULL;
-}
 
 int fileExists(const char *checkFile) {
 	if (access(checkFile, F_OK) == 0) 
@@ -4170,105 +3164,6 @@ int checkPluginFileStat(const char *path, time_t oldMTime, int set)
     return !set && changed;
 }
 
-char *getHostName() {
-	struct addrinfo hints, *info, *p;
-	int gai_result;
-        char host_name[1024];
-	char *ret = malloc(255);
-
-	host_name[1023] = '\0';
-	gethostname(host_name, 1023);
-	memset(&hints, 0, sizeof hints);
-	hints.ai_family = AF_UNSPEC;
-	hints.ai_socktype = SOCK_STREAM;
-	hints.ai_flags = AI_CANONNAME;
-
-	if ((gai_result = getaddrinfo(host_name, "http", &hints, &info)) != 0) {
-		fprintf(stderr, "getaddrinfo: %s\n", gai_strerror(gai_result));        }
-	for (p = info; p != NULL; p = p->ai_next) {
-		size_t dest_size = 255;
-                snprintf(ret, dest_size, "%s", p->ai_canonname);
-	}
-	freeaddrinfo(info);
-	info = NULL;
-	return ret;
-}
-
-#if 0
-/* process_almond_api moved to config.c */
-void process_almond_api(ConfVal value) {
-	if ((strcmp(value.strval, "true") == 0) || (value.intval >= 1)) {
-		local_api = true;
-	}
-}
-#endif
-
-/* process_almond_certificate moved to config.c */
-#if 0
-void process_almond_certificate(ConfVal value) {
-	almondCertificate = malloc((size_t)strlen(value.strval)+1);
-	if (almondCertificate == NULL) {
-		fprintf(stderr, "Failed to allocate memory [almondCertificate].\n");
-		writeLog("Failed to allocate memory [almondCertificate]", 2, 1);
-		config_memalloc_fails++;
-		return;
-	}
-	strncpy(almondCertificate, value.strval, strlen(value.strval));
-	almondCertificate[strlen(value.strval)] = '\0';
-	writeLog("Almond certificate provided if TLS for API is enabled.", 0, 1);
-}
-#endif
-
-/* process_almond_key moved to config.c */
-#if 0
-void process_almond_key(ConfVal value) {
-	almondKey = malloc((size_t)strlen(value.strval)+1);
-	if (almondKey == NULL) {
-		fprintf(stderr, "Failed to allocate memory [almondSSLKey].\n");
-		writeLog("Failed to allocate memory [almondSSLKey]", 2, 1);
-		config_memalloc_fails++;
-		return;
-	}
-	strncpy(almondKey, value.strval, strlen(value.strval));
-	almondKey[strlen(value.strval)] = '\0';
-	writeLog("Almond certificate key provided to be used by API to run with  SSL encryption.", 0, 1);
-}
-#endif
-
-/* process_almond_port moved to config.c */
-#if 0
-void process_almond_port(ConfVal value) {
-	if (value.intval >= 1) {
-        	local_port = value.intval;
-	}
-	else local_port = ALMOND_API_PORT;
-	if (local_api) {
-        	writeLog("Almond will enable local api.", 0, 1);
-        }
-}
-#endif
-
-/* process_almond_standalone moved to config.c */
-#if 0
-void process_almond_standalone(ConfVal value) {
-	if ((strcmp(value.strval, "true") == 0) || (value.intval >= 1)) {
-		writeLog("Almond will run standalone. No monitor data will be sent to HowRU.", 0, 1);
-		standalone = true;
-	}
-}
-#endif
-
-/* process_almond_api_tls moved to config.c */
-#if 0
-#if 0
-void process_almond_api_tls(ConfVal value) {
-	if ((strcmp(value.strval, "true") == 0) || (value.intval >= 1)) {
-		writeLog("Almond scheduler use TLS encryption.", 0, 1);
-		use_ssl = true;
-	}
-}
-#endif
-#endif
 
 void process_almond_format(ConfVal value) {
 	if (strcmp(value.strval, "json") == 0){
@@ -4315,8 +3210,6 @@ void process_conf_dir(ConfVal value) {
 	if (confDir != NULL)
         	memset(confDir, '\0', confdir_size);
 	if (directoryExists(value.strval, 255) == 0) {
-        	//strncpy(confDir, value.strval, strlen(value.strval));
-		//confDir[strlen(value.strval)] = '\0';
 		snprintf(confDir, confdir_size, "%s", value.strval);
         	confDirSet = true;
 	}
@@ -4327,8 +3220,6 @@ void process_conf_dir(ConfVal value) {
         		writeLog("Error creating configuration directory.", 2, 1);
         	}
         	else {
-        		//strncpy(confDir, value.strval, strlen(value.strval));
-			//confDir[strlen(value.strval)] = '\0';
 			snprintf(confDir, confdir_size, "%s", value.strval);
         		confDirSet = true;
         	}
@@ -4351,29 +3242,34 @@ void process_init_sleep(ConfVal value) {
 	writeLog("Init sleep for scheduler read.", 0, 1);
 }
 
-void process_almond_scheduler_type(ConfVal value) {
-	if (strcmp(value.strval, "time") == 0){
-		timeScheduler = true;
-		writeLog("Almond will use a time scheduler.", 0, 1);
-	}
-	else {
-		writeLog("Almond will use classic scheduler.", 0, 1);
-	}
+void process_almond_scheduler_type(ConfVal value)
+{
+    timeScheduler = strcmp(value.strval, "time") == 0;
+    writeLog(timeScheduler ? "Almond will use a time scheduler." :
+                             "Almond will use classic scheduler.", 0, 1);
 }
 
-void process_almond_sleep(ConfVal value) {
-	int i = strtol(value.strval, NULL, 0);
-	if (i < 1000)
-		i = 1000;
-	snprintf(infostr, infostr_size, "Scheduler sleep time is %d ms.", i);
-	writeLog(trim(infostr), 0, 1);
-	schedulerSleep = i;
+void process_almond_sleep(ConfVal value)
+{
+    int milliseconds;
+    if (!almond_parse_int(value.strval, 0, INT_MAX, &milliseconds)) {
+        writeLog("Invalid scheduler.sleepMs value.", 1, 1);
+        return;
+    }
+    schedulerSleep = milliseconds < 1000 ? 1000 : milliseconds;
+}
+
+static void process_plugin_timeout(ConfVal value)
+{
+    int seconds;
+    if (almond_parse_int(value.strval, 1, INT_MAX, &seconds))
+        almond_set_plugin_timeout((unsigned int)seconds);
+    else
+        writeLog("Invalid scheduler.pluginTimeoutSeconds value.", 1, 1);
 }
 
 void process_data_dir(ConfVal value) {
 	if (directoryExists(value.strval, 255) == 0) {
-		//strncpy(dataDir, value.strval, strlen(value.strval));
-		//dataDir[strlen(value.strval)] = '\0';
 		snprintf(dataDir, datadir_size, "%s", value.strval);
 		dataDirSet = true;
 	}
@@ -4385,8 +3281,6 @@ void process_data_dir(ConfVal value) {
 			return;
 		}
 		else {
-			//strncpy(dataDir, value.strval, strlen(value.strval));
-			//dataDir[strlen(value.strval)] = '\0';
 			snprintf(dataDir, datadir_size, "%s", value.strval);
 			dataDirSet = true;
 		}
@@ -4408,8 +3302,6 @@ void process_store_dir(ConfVal value) {
 			return;
                 }
                 else {
-                	//strncpy(storeDir, value.strval, strlen(value.strval));
-			//storeDir[strlen(value.strval)] = '\0';
 			snprintf(storeDir, storedir_size, "%s", value.strval);
                         storeDirSet = true;
                 }
@@ -4507,8 +3399,6 @@ void process_store_results(ConfVal value) {
 }
 
 void process_host_name(ConfVal value) {
-	/*strncpy(hostName, value.strval, strlen(value.strval));
-	hostName[strlen(value.strval)] = '\0';*/
 	snprintf(hostName, hostname_size, "%s", value.strval);
 	almond_api_publish_hostname(hostName);
 	snprintf(infostr, infostr_size, "Scheduler will give this host the virtual name: %s", hostName);
@@ -4517,8 +3407,6 @@ void process_host_name(ConfVal value) {
 
 void process_plugin_directory(ConfVal value) {
 	if (directoryExists(value.strval, 255) == 0) {
-       		//strncpy(pluginDir, value.strval, strlen(value.strval));
-		//pluginDir[strlen(value.strval)-1] = '\0';
 		snprintf(pluginDir, plugindir_size, "%s", value.strval);
                 pluginDirSet = true;
         }
@@ -4529,8 +3417,6 @@ void process_plugin_directory(ConfVal value) {
                         writeLog("Error creating plugins directory.", 2, 1);
                 }
                 else {
-			//strncpy(pluginDir, value.strval, strlen(value.strval));
-			//pluginDir[strlen(value.strval)-1] = '\0';
 			snprintf(pluginDir, plugindir_size, "%s", value.strval);
 			pluginDirSet = true;
 			writeLog("Created new plugin directory. It most likely is empty!", 1, 1);
@@ -4540,9 +3426,6 @@ void process_plugin_directory(ConfVal value) {
 
 void process_plugin_declaration(ConfVal v) {
 	if (access(v.strval, F_OK) == 0){
-		/*strncpy(pluginDeclarationFile, v.strval, strlen(v.strval));
-		pluginDeclarationFile[strlen(v.strval)] = '\0';*/
-		//strlcpy(pluginDeclarationFile, v.strval, sizeof(pluginDeclarationFile);
 		snprintf(pluginDeclarationFile, plugindeclarationfile_size, "%s", v.strval);
         }
         else {
@@ -4625,6 +3508,7 @@ void process_kafka_start_id(ConfVal val) {
 void process_kafka_brokers(ConfVal value) {
 	kafkaexportreqs++;
 	size_t kf_len = strlen(value.strval) + 1;
+	free(kafka_brokers);
 	kafka_brokers = malloc(kf_len);
 	if (kafka_brokers == NULL) {
 		fprintf(stderr, "Failed to allocate memory for kafka brokers.\n");
@@ -4634,7 +3518,6 @@ void process_kafka_brokers(ConfVal value) {
 	}
 	else
 		memset(kafka_brokers, '\0', (size_t)(strlen(value.strval)+1) * sizeof(char));
-	//strncpy(kafka_brokers, value.strval, strlen(value.strval));
 	snprintf(kafka_brokers, kf_len, "%s", value.strval);
 	snprintf(infostr, infostr_size, "Kafka export brokers is set to '%s'", kafka_brokers);
 	writeLog(trim(infostr), 0, 1);
@@ -4654,25 +3537,21 @@ void process_kafka_config_file(ConfVal value) {
 	writeLog(trim(infostr), 0, 1);
 }
 
-#if 0
+
 void process_kafka_topic(ConfVal val) {
 	kafkaexportreqs++;
-	size_t l = strlen(val.strval) + 1;
-	/* allocate once (avoid double allocation/leak) */
-	char *tmp = malloc(l);
+	char *tmp = strdup(val.strval);
 	if (tmp == NULL) {
 		fprintf(stderr, "Failed to allocate memory [kafka_topic].\n");
 		writeLog("Failed to allocate memory [kafka_topic]", 2, 1);
 		config_memalloc_fails++;
 		return;
 	}
-	memcpy(tmp, val.strval, l);
 	free(kafka_topic);
 	kafka_topic = tmp;
-        snprintf(infostr, infostr_size, "Kafka export topic is set to '%s'", kafka_topic);
-        writeLog(trim(infostr), 0, 1);
+	snprintf(infostr, infostr_size, "Kafka export topic is set to '%s'", kafka_topic);
+	writeLog(trim(infostr), 0, 1);
 }
-#endif
 
 void process_kafka_tag(ConfVal value) {
 	/* allocate via strdup and free previous value to avoid leaks */
@@ -4698,6 +3577,12 @@ void process_enable_kafka_ssl(ConfVal value) {
 	else {
 		writeLog("Kafka producer will connect with plain text", 0, 1);
 	}
+}
+
+void process_kafka_ssl_verify(ConfVal value) {
+	kafkaSSLVerify = !(strcmp(value.strval, "false") == 0 || strcmp(value.strval, "0") == 0);
+	if (!kafkaSSLVerify)
+		writeLog("Kafka broker certificate verification is disabled.", 1, 1);
 }
 
 void process_kafka_ca_certificate(ConfVal val) {
@@ -4837,7 +3722,6 @@ void process_run_gardener_at_start(ConfVal v) {
 void process_gardener_script(ConfVal value) {
 	if (access(value.strval, F_OK) == 0){
 		strncpy(gardenerScript, value.strval, gardenerscript_size);
-		//gardenerScript[strlen(value.strval)] = '\0';
 		gardenerScript[gardenerscript_size] = '\0';
 	}
 	else {
@@ -4857,27 +3741,6 @@ void process_enable_clear_data_cache(ConfVal value) {
         }
 }
 
-/* process_json_file moved to config.c */
-#if 0
-void process_json_file(ConfVal value) {
-	//strncpy(jsonFileName, value.strval, strlen(value.strval));
-	//jsonFileName[strlen(value.strval)] = '\0';
-	snprintf(jsonFileName, jsonfilename_size, "%s", value.strval);
-	snprintf(infostr, infostr_size, "Json data will be collected in file: %s.", jsonFileName);
-	writeLog(trim(infostr), 0, 1);
-}
-#endif
-
-/* process_metrics_file moved to config.c */
-#if 0
-void process_metrics_file(ConfVal val) {
-	/*strncpy(metricsFileName, val.strval, strlen(val.strval));
-        metricsFileName[strlen(val.strval)] = '\0';*/
-	snprintf(metricsFileName, metricsfilename_size, "%s", val.strval);
-	snprintf(infostr, infostr_size, "Metrics will be collected in file: %s", metricsFileName);
-	writeLog(trim(infostr), 0, 1);
-}
-#endif
 
 void process_metrics_output_prefix(ConfVal value) {
     snprintf(metricsOutputPrefix, metricsoutputprefix_size+1, "%s", value.strval);
@@ -4907,6 +3770,12 @@ int getConfigurationValues(void)
         jwt_initialize();
     loaded = true;
     updateInterval = 60;
+#ifdef USE_MINIMAL
+    if (enableKafkaExport) {
+        writeLog("This Almond build has no Kafka support. Kafka export is not enabled.", LOG_WARNING, 1);
+        enableKafkaExport = false;
+    }
+#endif
     if (enableKafkaExport && kafkaexportreqs < 2 && !useKafkaConfigFile) {
         writeLog("Not sufficient configuration to export to Kafka. Brokers and or topic is unknown.", LOG_WARNING, 1);
         writeLog("Kafka export is not enabled.", LOG_INFO, 1);
@@ -4963,542 +3832,21 @@ int check_file_truncation() {
 	return diff_seconds;
 }
 
-/* apiDryRun moved to api.c */
-
-#if 0
-/* apiRunPlugin moved to api.c */
-void apiRunPlugin(int plugin_id, int flags) {
-	char* pluginName = NULL;
-	char* message = NULL;
-	int waitCount = 0;
-
-	message = (char *) malloc(sizeof(char) * (apimessage_size+1));
-	if (message == NULL) {
-		writeLog("Failed to allocate memory for api message", 1, 0);
-		return;
-	}
-	else
-		memset(message, '\0', (size_t)(apimessage_size+1) * sizeof(char));
-	pluginName = malloc((size_t)(pluginitemname_size + 1) * sizeof(char));
-	if (pluginName == NULL) {
-		fprintf(stderr, "Failed to allocate memory in apiRunPlugin.\n");
-                writeLog("Failed to allocate memory [apiRunPlugin: pluginName]", 2, 0);
-                return;
-        }
-	else
-		memset(pluginName, '\0', (size_t)(pluginitemname_size+1) * sizeof(char));
-	// In new structure increase id with one
-	//plugin_id++;
-	pluginName = strdup(g_plugins[plugin_id]->name);
-        removeChar(pluginName, '[');
-        removeChar(pluginName, ']');
-	// Check if same plugin is running in thread, in which case wait...
-	while (threadIds[(short)plugin_id] > 0) {
-		writeLog("Waiting for thread to finish...", 0, 0);
-		sleep(1);
-		waitCount++;
-		if (waitCount > 10) {
-			writeLog("Reached waitCount threshold. Continue.", 1, 0);
-			break;
-		}
-	}
-	char p_id[12];
-	snprintf(p_id, sizeof(p_id), "%i",plugin_id);
-	setApiCmdFile("execute", p_id);
-	strcpy(message, "{\n     \"executePlugin\":\"");
-	strcat(message, pluginName);
-	strcat(message, "\"");
-	if (flags == API_FLAGS_VERBOSE) {
-		strcat(message, ",\n");
-		sleep(10);
-		strcat(message, "     \"pluginOutput:\":\"");
-		strcat(message, trim(g_plugins[plugin_id]->output.retString));
-		strcat(message, "\"");
-        }
-	strcat(message, "\n}\n");
-	socket_message = malloc((size_t)(apimessage_size + 1) * sizeof(char));
-	if (socket_message == NULL) {
-		fprintf(stderr, "Failed to allocate memory in apiRunPlugin.\n");
-                writeLog("Failed to allocate memory [apiRunPlugin: socket_message]", 2, 0);
-                return;
-        }
-	else
-		memset(socket_message, '\0', (size_t)(apimessage_size + 1) * sizeof(char));
-	if (strlen(message) > apimessage_size) {
-		printf("DEBUG: [apiRunPlugin] Message is larger than size.\n");
-		message[apimessage_size-1] = '\0';
-	}
-	strncpy(socket_message, message, (size_t)apimessage_size);
-	free(pluginName);
-	pluginName = NULL;
-	if (message != NULL) {
-		free(message);
-		message = NULL;
-	}	
-}
-#endif
-
-#if 0
-void apiReadData(int plugin_id, int flags) {
-	char* pluginName = NULL;
-	char rCode[12];
-	char* message = NULL;
-	unsigned short is_error = 0;
-
-	if (plugin_id < 0) {
-		printf("Strange things happen...\n");
-		return;
-	}
-
-	message = malloc((size_t)apimessage_size * sizeof(char)+1);
-	if (message == NULL) {
-		writeLog("Failed to allocate memory for api message.", 1, 0);
-	}
-	else
-       		message[0] = '\0';
-	pluginName = malloc((size_t)pluginitemname_size * sizeof(char)+1);
-	if (pluginName == NULL) {
-		fprintf(stderr, "Failed to allocate memory in apiReadData.\n");
-		writeLog("Failed to allocate memory [apiReadData:pluginName]", 2, 0);
-		return;
-	}
-	if (plugin_id < 0 && flags == 0) {
-		printf("This is an invalid check.\n");
-		is_error++;
-	}
-	if (plugin_id > decCount || flags > 100) {
-		printf("This is an invalid check.\n");
-		is_error++;
-	}	
-	if (is_error > 0) {
-		strcat(message, "{\n     \"almond\":\"Invalid check - no such plugin or flag\"\n}\n");
-		socket_message = malloc((size_t)(apimessage_size + 1) * sizeof(char));
-                if (socket_message == NULL) {
-                        fprintf(stderr, "Failed to allocate memory.\n");
-                        writeLog("Failed to allocate memory in [apiReadData:socket_message]", 2, 0);
-                        return;
-                }
-		else
-			memset(socket_message, '\0', (size_t)(apimessage_size + 1) * sizeof(char));
-                strcpy(socket_message, message);
-                free(message);
-                free(pluginName);
-                message = pluginName = NULL;
-		return;
-	}
-	// In new structure I need to increase id with 1
-	//plugin_id += 1;
-	pluginName = strdup(g_plugins[plugin_id]->name);
-        removeChar(pluginName, '[');
-        removeChar(pluginName, ']');
-	if (flags == API_FLAGS_VERBOSE) {
-		strcat(message,"{\n     \"name\":\"");
-        	strcat(message, pluginName);
-        	strcat(message, "\",\n");
-		strcat(message, "     \"description\":\"");
-	        strcat(message, g_plugins[plugin_id]->description);
-		strcat(message, "\",\n");
-		switch (g_plugins[plugin_id]->output.retCode) {
-			case 0:
-				strcat(message, "     \"pluginStatus\":\"OK\",\n");
-				break;
-			case 1:
-				strcat(message, "     \"pluginStatus\":\"WARNING\",\n");	
-				break;
-			case 2: 
-				strcat(message, "     \"pluginStatus\":\"CRITICAL\",\n");
-				break;
-			default:
-				strcat(message, "     \"pluginStatus\":\"UNKNOWN\",\n");
-				break;
-		}
-		strcat(message, "     \"pluginStatusCode\":\"");
-		sprintf(rCode, "%d", g_plugins[plugin_id]->output.retCode); 
-	   	strcat(message, trim(rCode));
-		strcat(message,  "\",\n");
-		strcat(message, "     \"pluginOutput\":\"");
-		strcat(message, trim(g_plugins[plugin_id]->output.retString));
-		strcat(message, "\",\n");
-		strcat(message, "     \"pluginStatusChanged\":\"");
-		strcat(message, g_plugins[plugin_id]->statusChanged);
-		strcat(message, "\",\n");
-		strcat(message, "     \"lastChange\":\"");
-		strcat(message, g_plugins[plugin_id]->lastChangeTimestamp);
-		strcat(message, "\",\n");
-		strcat(message, "     \"lastRun\":\"");
-		strcat(message, g_plugins[plugin_id]->lastRunTimestamp);
-		strcat(message, "\",\n");
-                strcat(message, "     \"nextScheduledRun\":\"");
-		strcat(message, g_plugins[plugin_id]->nextRunTimestamp);
-		strcat(message, "\"\n");
-	}
-        else {
-		strcat(message,"{\n     \"");
-                strcat(message, pluginName);
-                strcat(message, "\":\"");
-                strcat(message, trim(g_plugins[plugin_id]->output.retString));
-                strcat(message, "\"\n");
-	}
-	strcat(message, "}\n");
-	free(pluginName);
-	pluginName = NULL;
-	socket_message = malloc((size_t)(apimessage_size + 1) * sizeof(char));
-	if (socket_message == NULL) {
-		fprintf(stderr, "Failed to allocate memory.\n");
-		writeLog("Failed to allocate memory in [apiReadData:socket_message]", 2, 0);
-		return;
-	}
-	else
-		memset(socket_message, '\0', (size_t)(apimessage_size + 1) * sizeof(char));
-	strncpy(socket_message, message, (size_t)apimessage_size);
-	free(message);
-	message = NULL;
-}
-#endif
-
-void __deprecated_createUpdateFile(struct PluginItem *item, struct PluginOutput *output, char name[3]) {
-	FILE *fp = NULL;
-	char filename[30];
-       	
-	strcpy(filename, "/opt/almond/api_cmd/");
-	strncat(filename, name, 3);
-	strncat(filename, ".udf", 5);
-	filename[strlen(filename)] = '\0';
-	fp = fopen(filename, "w");
-	fprintf(fp, "item_id\t%s\n", name);
-	fprintf(fp, "item_lastruntimestamp\t%s\n", item->lastRunTimestamp);
-	fprintf(fp, "item_nextruntimestamp\t%s\n", item->nextRunTimestamp);
-	fprintf(fp, "item_lastchangetimestamp\t%s\n", item->lastChangeTimestamp);
-	fprintf(fp, "item_statuschanged\t%s\n", item->statusChanged);
-	fprintf(fp, "item_nextrun\t");
-	//fwrite(&item->nextRun, sizeof(time_t), 1, fp);
-	fprintf(fp, "\noutput_retcode\t%i\n", output->retCode);
-	fprintf(fp, "output_retstring\t%s\n", output->retString);
-	fclose(fp);
-	fp = NULL;
-}
-
-/* apiGetMetrics moved to api.c */
-#if 0
-	char* pluginName = NULL;
-	char rCode[12];
-	char strNum[12];
-        char* message = NULL;
-	unsigned short is_error = 0;
-        
-	message = malloc((size_t)apimessage_size+1 * sizeof(char));
-	if (message == NULL) {
-		writeLog("Could not allocate memory for apimessage", 2, 0);
-		return;
-	}
-	else {
-		memset(message, '\0', (size_t)apimessage_size+1 * sizeof(char));
-	}
-	if (plugin_id == 0 && flags == 0) {
-                printf("This is an invalid check.\n");
-                is_error++;
-        }
-        if (plugin_id > decCount || flags > 100) {
-                printf("This is an invalid check.\n");
-                is_error++;
-        }
-        if (is_error > 0) {
-                strcat(message, "{\n     \"almond\":\"Invalid check - no such plugin or flag\"\n}\n");
-                socket_message = malloc((size_t)strlen(message)+1);
-                if (socket_message == NULL) {
-                        fprintf(stderr, "Failed to allocate memory.\n");
-                        writeLog("Failed to allocate memory in [apiReadData:socket_message]", 2, 0);
-                        return;
-                }
-                strcpy(socket_message, message);
-                free(message);
-                free(pluginName);
-                message = pluginName = NULL;
-                return;
-        }
-	// In new structure increase id with 1
-	//plugin_id += 1;
-        snprintf(strNum, sizeof(strNum), "%d", plugin_id);
-        setApiCmdFile("update", strNum);
-	pluginName = (char *)malloc((size_t)(pluginitemname_size+1) * sizeof(char));
-	if (pluginName == NULL) {
-		fprintf(stderr, "Memory allocation failed.\n");
-		writeLog("Failed to allocate memory [apiRunAndRead:pluginName]", 2, 0);
-		return;
-	}
-	else
-		memset(pluginName, '\0', (size_t)(pluginitemname_size+1) * sizeof(char));
-        strncpy(pluginName, g_plugins[plugin_id]->name, (size_t)pluginitemname_size+1);
-        removeChar(pluginName, '[');
-        removeChar(pluginName, ']');
-        //runPlugin(plugin_id, 0);
-        PluginItem *item = g_plugins[plugin_id];
-        if (item) {
-            run_plugin(item);
-        }
-	if (timeScheduler)
-		rescheduleChecks();
-        createUpdateFile(g_plugins[plugin_id], strNum);
-	strcpy(message, "{\n     \"executePlugin\":\"");
-        strcat(message, pluginName);
-        strcat(message, "\",\n");
-        strcat(message, "      \"result\": {\n");
-	sleep(10);
-	if (flags == API_FLAGS_VERBOSE) {
-		strcat(message, "          \"name\":\"");
-		strcat(message, pluginName);
-		free(pluginName);
-		pluginName = NULL;
-		strcat(message, "\",\n");
-		strcat(message, "          \"description\":\"");
-                strcat(message, g_plugins[plugin_id]->description);
-                strcat(message, "\",\n");
-                switch (g_plugins[plugin_id]->output.retCode) {
-                        case 0:
-                                strcat(message, "          \"pluginStatus\":\"OK\",\n");
-                                break;
-                        case 1:
-                                strcat(message, "          \"pluginStatus\":\"WARNING\",\n");
-                                break;
-                        case 2:
-                                strcat(message, "          \"pluginStatus\":\"CRITICAL\",\n");
-                                break;
-                        default:
-                                strcat(message, "          \"pluginStatus\":\"UNKNOWN\",\n");
-                                break;
-                }
-                strcat(message, "          \"pluginStatusCode\":\"");
-                sprintf(rCode, "%d", g_plugins[plugin_id]->output.retCode);
-                strcat(message, trim(rCode));
-                strcat(message,  "\",\n");
-                strcat(message, "          \"pluginOutput\":\"");
-                strcat(message, trim(g_plugins[plugin_id]->output.retString));
-                strcat(message, "\",\n");
-                strcat(message, "          \"pluginStatusChanged\":\"");
-                strcat(message, g_plugins[plugin_id]->statusChanged);
-                strcat(message, "\",\n");
-                strcat(message, "          \"lastChange\":\"");
-                strcat(message, g_plugins[plugin_id]->lastChangeTimestamp);
-                strcat(message, "\",\n");
-                strcat(message, "          \"lastRun\":\"");
-                strcat(message, g_plugins[plugin_id]->lastRunTimestamp);
-                strcat(message, "\",\n");
-                strcat(message, "          \"nextScheduledRun\":\"");
-                strcat(message, g_plugins[plugin_id]->nextRunTimestamp);
-                strcat(message, "\"\n     }\n");
-	}
-	else {
-		strcat(message, "          \"returnString\":\"");
-		strcat(message, trim(g_plugins[plugin_id]->output.retString));
-		strcat(message, "\"\n     }\n");
-	}
-	strcat(message, "}\n");
-	socket_message = malloc((size_t)(apimessage_size+1) * sizeof(char)); 
-	if (socket_message == NULL) {
-		fprintf(stderr, "Failed to allocate memory.\n");
-		writeLog("Failed to allocate memory [apiRunAndRead:socket_message]", 2, 0);
-		return;
-	}
-	if (strlen(message) > apimessage_size) {
-		printf("Message is to big. Try increase apimessage_size.\n");
-		message[apimessage_size-1] = '\0';
-	}
-	strncpy(socket_message, message, (size_t)apimessage_size);
-	if (pluginName != NULL) {
-		free(pluginName);
-		pluginName = NULL;
-	}
-	if (message != NULL) {
-		free(message);
-		message = NULL;
-	}
-}
-#endif
-
-/* apiGetMetrics moved to api.c */
-#if 0
-void apiGetMetrics() {
-	char ch = '/';
-
-	snprintf(storeName, storename_size, "%s%c%s", storeDir, ch, metricsFileName);
-	apiReadFile(storeName, 2);
-}
-
-#if 0
-void apiGetHostName() {
-	char nm[9];
-	strcpy(nm, "hostname");
-	constructSocketMessage(nm, hostName);
-}
-#endif
-
-#if 0
-void apiShowVersion() {
-	char version[8];
-	strcpy(version, "version");
-	constructSocketMessage(version, VERSION);
-}
-#endif
-
-#if 0
-void apiShowPluginStatus() {
-	int num_of_oks = 0, num_of_warnings = 0, num_of_criticals = 0, num_of_unknowns = 0;
-	for (int i = 0; i < decCount; i++) {
-		switch(g_plugins[i]->output.retCode) {
-			case 0:
-				num_of_oks++;
-				break;
-			case 1:
-				num_of_warnings++;
-				break;
-			case 2:
-				num_of_criticals++;
-				break;
-			default:
-				num_of_unknowns++;
-				break;
-		}
-	}
-	json_object *jobj = json_object_new_object();
-	json_object_object_add(jobj, "number_of_checks", json_object_new_int(decCount));
-	json_object_object_add(jobj, "ok", json_object_new_int(num_of_oks));
-	json_object_object_add(jobj, "warning", json_object_new_int(num_of_warnings));
-	json_object_object_add(jobj, "critical", json_object_new_int(num_of_criticals));
-	json_object_object_add(jobj, "unknown", json_object_new_int(num_of_unknowns));
-	const char *json_str = json_object_to_json_string(jobj);
-	int size = strlen(json_str) + 2;
-        socket_message = malloc((size_t)size);
-        if (socket_message == NULL) {
-                printf("Memory allocation failed.\n");
-                writeLog("Memory allocation failed [constructSocketMessage:socket_message]", 2, 0);
-                return;
-        }
-        else
-                memset(socket_message, '\0', (size_t)size * sizeof(char));
-        snprintf(socket_message, (size_t)size, "%s\n", json_str);
-	json_object_put(jobj);
-}
-#endif
-
-#if 0
-void apiCheckPluginConf() {
-	int res = check_plugin_conf_file(pluginDeclarationFile);
-	if (res == 0) {
-		constructSocketMessage("pluginconfiguration", "true");
-	}
-	else
-		constructSocketMessage("pluginconfiguration", "false");
-}
-#endif
-
-#if 0
-void apiGetVars(int v) {
-	switch (v) {
-		case 1:
-			if (kafka_tag == NULL)
-                        	constructSocketMessage("kafkatag", "NULL");
-                	else
-                        	constructSocketMessage("kafkatag", kafka_tag);
-			break;
-		case 2:
-			constructSocketMessage("metricsprefix", metricsOutputPrefix);
-			break;
-		case 3:
-			constructSocketMessage("jsonfilename", jsonFileName);
-			break;
-		case 4:
-			constructSocketMessage("metricsfilename", metricsFileName);
-			break;
-		case 5:
-			if (useKafkaConfigFile) {
-				char* currentTopic = getKafkaTopic();
-				if (currentTopic != NULL) {
-					constructSocketMessage("kafkatopic", currentTopic);
-				}
-				else {
-					constructSocketMessage("kafkatopic", "NULL");
-				}
-			}
-			else if (kafka_topic == NULL)
-                        	constructSocketMessage("kafkatopic", "NULL");
-			else
-                        	constructSocketMessage("kafkatopic", kafka_topic);
-			break;
-		case 6:
-			int length = snprintf(NULL, 0, "%d", schedulerSleep);
-			char* sleep_num = malloc(length + 1);
-			snprintf(sleep_num, length + 1,  "%d", schedulerSleep);
-			constructSocketMessage("schedulersleep", sleep_num);
-			free(sleep_num);
-			break;
-		case 7:
-			char soe_val[6];
-			sprintf(soe_val, "%s", saveOnExit ? "true" : "false");
-			constructSocketMessage("saveonexit", soe_val);
-			break;
-		case 8:
-			char plo_val[6];
-			sprintf(plo_val, "%s", logPluginOutput ? "true" : "false");
-			constructSocketMessage("pluginoutput", plo_val);
-			break;
-		case 9:
-			char s_kStartId[2];
-			sprintf(s_kStartId, "%d", kafka_start_id);
-			constructSocketMessage("kafkastartid", s_kStartId);
-			break;
-		case 10:
-			char plts[14];
-			sprintf(plts, "%ld", tPluginFile);
-			constructSocketMessage("pluginslastchangets", plts);
-			break;
-		case 11:
-			if (!external_scheduler) {
-				constructSocketMessage("scheduler", "internal");
-			}
-			else {
-				constructSocketMessage("scheduler", "external");
-			}
-			break;
-		case 12:
-			if (push_url == NULL) 
-				constructSocketMessage("pushurl", "NULL");
-			else
-				constructSocketMessage("pushurl", push_url);
-			break;
-		case 13:
-			char a_port[10];
-			sprintf(a_port, "%d", push_port);
-			constructSocketMessage("pushport", a_port);
-			break;
-		case 14:
-			int length = snprintf(NULL, 0, "%d", push_interval);
-                        char* p_interval = malloc(length + 1);
-                        snprintf(p_interval, length + 1,  "%d", push_interval);
-                        constructSocketMessage("pushinterval", p_interval);
-                        free(p_interval);
-			break;
-		default:
-			constructSocketMessage("getvar", "No matching object found");
-	}
-}
-#endif
-#endif
 
 void apiReadAll() {
-	//char ch = '/';
+	char path[PATH_MAX];
 
-	/*strcpy(fileName, dataDir);
-	strncat(fileName, &ch, 1);
-	strcat(fileName, jsonFileName);*/
-	int written = snprintf(fileName, filename_size, "%s/%s", dataDir, jsonFileName);
+	pthread_mutex_lock(&mtx);
+	int written = snprintf(path, sizeof path, "%s/%s", dataDir, jsonFileName);
+	pthread_mutex_unlock(&mtx);
 	if (written < 0) {
 		writeLog("Could not read from jsonfile. Encoding error getting file name.", 1, 0);
 	}
-	else if ((size_t)written >= filename_size) {
+	else if ((size_t)written >= sizeof path) {
 		writeLog("Could not get jsonfile. Name is too long.", 1, 0);
 	}
-	else 
-		apiReadFile(fileName, 0); 
+	else
+		apiReadFile(path, 0);
 }
 
 static const char *plugin_status_name_json(int status_code) {
@@ -5824,15 +4172,9 @@ void writePluginResultToFile(int storeIndex, int update) {
 		checkName = strdup(g_plugins[storeIndex]->name);
 	else
 		checkName = strdup(update_g_plugins[storeIndex].name);
-	//memmove(checkName, checkName+1,strlen(checkName));
-	//checkName[strlen(checkName)-1] = '\0';
-	/*strcpy(fileName, storeDir);
-	strncat(fileName, &ch, 1);
-	strcat(fileName, checkName);*/
 	char *dot = strchr(hostName, '.');
 	int prefix_len = dot ? (dot - hostName) : strlen(hostName);
 	snprintf(fileName, filename_size, "%s%c%.*s_%s", storeDir, ch, prefix_len, hostName, checkName);
-	//snprintf(fileName, filename_size, "%s%c%s", storeDir, ch, checkName);
 	free(checkName);
 	checkName = NULL;
 	time_t rawtime;
@@ -5874,11 +4216,6 @@ void writeToKafkaTopic(int storeIndex, int update) {
         time_t tTime = time(NULL);
         struct tm tm = *localtime(&tTime);
 
-	/*if (kafkaAvro) 
-		writeLog("DEBUG: Kafka Avro is enabled.", 0, 0);
-	else
-		writeLog("DEBUG: Kafka Avro is disabled.", 0, 0);
-        */
 
         int len = snprintf(currTime, max_timestamp_size, "%04d-%02d-%02d %02d:%02d:%02d", tm.tm_year + 1900, tm.tm_mon +1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
 	if (len >= dest_size) {
@@ -5922,74 +4259,20 @@ void writeToKafkaTopic(int storeIndex, int update) {
 	add_plugin_status_metadata_json(j_data, g_plugins[storeIndex]);
     	json_object_object_add(j_data, "pluginStatusCode", json_object_new_int(g_plugins[storeIndex]->output.retCode));
 
-	/*if (enableCollector) {
-		printf("DEBUG: Collector enabled\n");
-		if (collector_metadata) {
-			printf("DEBUG: collector_metadata enabled\n");
-                        struct json_object *labels = get_labels_by_id(storeIndex);
-                        if (labels) {
-                                json_object_get(labels);
-                                json_object_object_add(j_data, "labels", labels);
-                        }
-                }
-                if (collector_metrics) {
-			printf("DEBUG: collector_metrics enabled\n");
-                        struct json_object *perf = parse_perfdata(g_plugins[storeIndex]->output.retString);
-                        if (perf) {
-                                json_object_object_add(j_data, "metrics", perf);
-                        }
-
-             	}
-	}*/
 
 	struct json_object *j_root = json_object_new_object();
     	json_object_object_add(j_root, "name", json_object_new_string(hostName));
-        /*int count_bytes = strlen(hostName) + strlen(g_plugins[storeIndex]->lastChangeTimestamp) + strlen(g_plugins[storeIndex]->lastRunTimestamp) + strlen(g_plugins[storeIndex]->name) + strlen(g_plugins[storeIndex]->nextRunTimestamp);
-        count_bytes += pluginitemdesc_size + pluginoutput_size;
-        count_bytes += strlen(pluginStatus) + strlen(g_plugins[storeIndex]->statusChanged);
-        count_bytes += 185;*/
         int kafka_export_addons = 0;
         if (enableKafkaTag) {
-        	//count_bytes += strlen(kafka_tag);
-        	//count_bytes += 12; // {"tag":""}
         	kafka_export_addons += 10;
         }
         if (enableKafkaId) {
-        	//count_bytes += 9; // {"id":""}
-        	//int length = snprintf(NULL, 0, "%d", kafka_start_id);
-        	//count_bytes += length;
         	kafka_export_addons += 20;
         }
-	/*payload = malloc((size_t)count_bytes);
-        if (payload == NULL) {
-        	fprintf(stderr, "Could not allocate memory for payload.\n");
-        	writeLog("Failed to allocate memory [runPlugin:enableKafkaExport:payload]", 2, 0);
-        	return;
-        }*/
         if (kafka_export_addons < 1) {
-        	/*sprintf(payload, "{\"name\":\"%s\", \"data\": {\"lastChange\":\"%s\", \"lastRun\":\"%s\", \"name\":\"%s\", \"nextRun\":\"%s\", \"pluginName\":\"%s\", \"pluginOutput\":\"%s\", \"pluginStatus\":\"%s\", \"pluginStatusChanged\":\"%s\", \"pluginStatusCode\":\"%d\"}}", hostName, g_plugins[storeIndex]->lastChangeTimestamp, currTime, pluginName, g_plugins[storeIndex]->nextRunTimestamp, g_plugins[storeIndex]->description, g_plugins[storeIndex]->output.retString, pluginStatus, g_plugins[storeIndex]->statusChanged, g_plugins[storeIndex]->output.retCode);
-        	printf("Payload = %s\n", payload);*/
 		printf("No add ons\n");
         }
         else {
-       		/*if (kafka_export_addons == KAFKA_EXPORT_TAG) {
-        		sprintf(payload, "{\"name\":\"%s\", \"tag\":\"%s\", \"data\": {\"lastChange\":\"%s\", \"lastRun\":\"%s\", \"name\":\"%s\", \"nextRun\":\"%s\", \"pluginName\":\"%s\", \"pluginOutput\":\"%s\", \"pluginStatus\":\"%s\", \"pluginStatusChanged\":\"%s\", \"pluginStatusCode\":\"%d\"}}", hostName, kafka_tag, g_plugins[storeIndex]->lastChangeTimestamp, currTime, pluginName, g_plugins[storeIndex]->nextRunTimestamp, g_plugins[storeIndex]->description, g_plugins[storeIndex]->output.retString, pluginStatus, g_plugins[storeIndex]->statusChanged, g_plugins[storeIndex]->output.retCode);
-			json_object_object_add(j_root, "tag", json_object_new_string(kafka_tag));
-        	}
-        	else {
-        		int nKafkaId = kafka_start_id + storeIndex;
-        		int length = snprintf(NULL, 0, "%d", nKafkaId);
-        		char* kafka_id = malloc((size_t)length + 1);
-        		snprintf(kafka_id, (size_t)length+1, "%d", nKafkaId);
-        		if (kafka_export_addons == KAFKA_EXPORT_ID) {
-        			sprintf(payload, "{\"name\":\"%s\", \"id\":\"%s\", \"data\": {\"lastChange\":\"%s\", \"lastRun\":\"%s\", \"name\":\"%s\", \"nextRun\":\"%s\", \"pluginName\":\"%s\", \"pluginOutput\":\"%s\", \"pluginStatus\":\"%s\", \"pluginStatusChanged\":\"%s\", \"pluginStatusCode\":\"%d\"}}", hostName, kafka_id, g_plugins[storeIndex]->lastChangeTimestamp, currTime, pluginName, g_plugins[storeIndex]->nextRunTimestamp, g_plugins[storeIndex]->description, g_plugins[storeIndex]->output.retString, pluginStatus, g_plugins[storeIndex]->statusChanged, g_plugins[storeIndex]->output.retCode);
-				json_object_object_add(j_root, "id", json_object_new_int(nKafkaId));
-        		}
-        		else if (kafka_export_addons == KAFKA_EXPORT_IDTAG) {
-        			sprintf(payload, "{\"name\":\"%s\", \"id\":\"%s\",\"tag\":\"%s\", \"data\": {\"lastChange\":\"%s\", \"lastRun\":\"%s\", \"name\":\"%s\", \"nextRun\":\"%s\", \"pluginName\":\"%s\", \"pluginOutput\":\"%s\", \"pluginStatus\":\"%s\", \"pluginStatusChanged\":\"%s\", \"pluginStatusCode\":\"%d\"}}", hostName, kafka_id, kafka_tag, g_plugins[storeIndex]->lastChangeTimestamp, currTime, pluginName, g_plugins[storeIndex]->nextRunTimestamp, g_plugins[storeIndex]->description, g_plugins[storeIndex]->output.retString, pluginStatus, g_plugins[storeIndex]->statusChanged, g_plugins[storeIndex]->output.retCode);
-                        }
-			
-                }*/
 		if (kafka_export_addons == KAFKA_EXPORT_TAG || kafka_export_addons == KAFKA_EXPORT_IDTAG) {
         		json_object_object_add(j_root, "tag", json_object_new_string(kafka_tag));
     		}
@@ -6084,7 +4367,6 @@ void writeToKafkaTopic(int storeIndex, int update) {
     				.labels = get_labels_by_id(storeIndex),
                                 .metrics = parse_perfdata(g_plugins[storeIndex]->output.retString)
 			};
-			//send_avro_message_to_kafka(kafka_brokers, kafka_topic, hostName, kafka_id, kafka_tag, g_plugins[storeIndex]->lastChangeTimestamp, currTime, pluginName, g_plugins[storeIndex]->nextRunTimestamp, g_plugins[storeIndex]->description, g_plugins[storeIndex]->output.retString, pluginStatus, g_plugins[storeIndex]->statusChanged, g_plugins[storeIndex]->output.retCode);
 			send_avro_message_to_gkafka(kafka_brokers, kafka_topic, &msg);
 			/* Requires synchronous consumption of msg; verify in mod_avro.c. */
 			if (msg.metrics) json_object_put(msg.metrics);
@@ -6112,443 +4394,102 @@ void writeToKafkaTopic(int storeIndex, int update) {
         payload = NULL;
 }
 
-void runPluginCommand(int index, char* command) {
-	if (!getPluginItem((size_t)index))
-		return;
-	int prevRetCode = 0;
-	clock_t ct;
-	time_t t;
-	//char currTime[22];
-	char currTime[TIME_BUF_LEN];
-	int rc = 0;
-
-	if (strlen(command) > 100) {
-		writeLog("Command longer than expected. Aborting run.", 1, 0);
-		return;
-	}
-	prevRetCode = g_plugins[index]->output.retCode;
-	ct = clock();
-	time(&t);
-	snprintf(infostr, infostr_size, "Running %s.", trim(command));
-	writeLog(trim(infostr), 0, 0);
-	TrackedPopen tp = tracked_popen(trim(command));
-	if (tp.fp == NULL) {
-		printf("Failed to run command\n");
-		writeLog("Failed to run command.", 1, 0);
-		// Update with failed run
-		g_plugins[index]->output.retCode = 3;
-		replace_plugin_output(g_plugins[index], "UNKNOWN: Failed to run command");
-		return;
-	}
-	add_plugin_pid(tp.pid);
-        while (fgets(pluginReturnString, pluginmessage_size, tp.fp) != NULL) {
-		// // VERBOSE  printf("%s", pluginReturnString);
-	}
-	rc = tracked_pclose(&tp);
-        if (rc == -1) {
-        	snprintf(infostr, infostr_size,
-                     "[runPlugin] tracked_pclose failed: errno %d (%s)",
-                     errno, strerror(errno));
-        	writeLog(trim(infostr), 1, 0);
-        }
-
-	if (rc > 0) {
-        	if (rc == 256)
-        		g_plugins[index]->output.retCode = 1;
-        	else if (rc == 512)
-        		g_plugins[index]->output.retCode = 2;
-        	else
-        		g_plugins[index]->output.retCode = rc;
-        }
-        else
-        	g_plugins[index]->output.retCode = rc;
-	remove_plugin_pid(tp.pid);
-	if (pluginReturnString != NULL)
-		replace_plugin_output(g_plugins[index], trim(pluginReturnString));
-	size_t dest_size = 20;
-        time_t tTime = time(NULL);
-        struct tm tm = *localtime(&tTime);
-	int tlen = snprintf(currTime, max_timestamp_size, "%04d-%02d-%02d %02d:%02d:%02d", tm.tm_year + 1900, tm.tm_mon +1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
-	if (tlen >= dest_size) {
-		writeLog("Possible truncation of timestamp in function 'runPluginCommand'.", 1, 0);
-	}
-	if (g_plugins[index]->output.prevRetCode != -1){
-        	//snprintf(currTime, dest_size, "%04d-%02d-%02d %02d:%02d:%02d", tm.tm_year + 1900, tm.tm_mon +1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
-                if (prevRetCode != g_plugins[index]->output.retCode){
-                	strcpy(g_plugins[index]->statusChanged, "1");
-                	strcpy(g_plugins[index]->lastChangeTimestamp, currTime);
-                }
-                else {
-                	strcpy(g_plugins[index]->statusChanged, "0");
-                }
-		strcpy(g_plugins[index]->lastRunTimestamp, currTime);
-                time_t nextTime = t + (g_plugins[index]->interval * 60);
-                struct tm tNextTime;
-                memset(&tNextTime, '\0', sizeof(struct tm));
-                localtime_r(&nextTime, &tNextTime);
-                int len = snprintf(g_plugins[index]->nextRunTimestamp, dest_size, "%04d-%02d-%02d %02d:%02d:%02d", tNextTime.tm_year + 1900, tNextTime.tm_mon +1, tNextTime.tm_mday, tNextTime.tm_hour, tNextTime.tm_min, tNextTime.tm_sec);
-		if (len >= dest_size) {
-			writeLog("Possible truncation of timestamp in 'runPluginCommand'.", 1, 0);
-		}
-                g_plugins[index]->nextRun = nextTime;
-                g_plugins[index]->output.prevRetCode = g_plugins[index]->output.retCode;
-                if (timeScheduler) {
-                	scheduler[0].timestamp = nextTime;
-                }
-       	}
-       	else {
-       		g_plugins[index]->output.prevRetCode = 0;
-      	}
-      	ct = clock() -ct;
-        snprintf(infostr, infostr_size, "%s executed. Execution took %.0f milliseconds.\n", g_plugins[index]->name, (double)ct);
-        writeLog(trim(infostr), 0, 0);
-        if (logPluginOutput == true) {
-                char* o_info;
-                int o_info_size = pluginmessage_size + 195;
-                o_info = malloc((size_t)o_info_size * sizeof(char));
-                if (o_info == NULL) {
-                        writeLog("Could not allocate memory for variable 'o_info'.", 2, 0);
-			return;
-                }
-                snprintf(o_info, (size_t)o_info_size, "%s : %s", g_plugins[index]->name, pluginReturnString);
-                writeLog(trim(o_info), 0, 0);
-                free(o_info);
-                o_info = NULL;
-        }
-	if (pluginResultToFile) {
-		writePluginResultToFile(index, 0);
-	}
-	if (enableKafkaExport) {
-                writeToKafkaTopic(index, 0);
-	}
-}
-
-void runPluginOld(int storeIndex, int update) {
-	char ch = '/';
-	int prevRetCode = 0;
-	clock_t ct;
-	time_t t;
-	//char currTime[22];
-	char currTime[TIME_BUF_LEN];
-	int rc = 0;
-	char sPluginCommand[plugincommand_size];
-
-	if (update > 0)
-		prevRetCode = g_plugins[storeIndex]->output.retCode;
-	ct = clock();
-	time(&t);
-	// Test local var
-	//strcpy(sPluginCommand, pluginDir);
-	//strncat(sPluginCommand, &ch, 1);
-	//sPluginCommand[plugincommand_size -1] = '\0';
-	snprintf(sPluginCommand, plugincommand_size, "%s%c", pluginDir, ch);
-	if (update > 0) {
-                strcat(sPluginCommand, update_g_plugins[storeIndex].command);
-                snprintf(infostr, infostr_size, "Running: %s.", update_g_plugins[storeIndex].command);
-        }
-        else {
-                strcat(sPluginCommand, g_plugins[storeIndex]->command);
-                snprintf(infostr, infostr_size, "Running: %s.", g_plugins[storeIndex]->command);
-        }
-	writeLog(trim(infostr), 0, 0);
-	TrackedPopen tp = tracked_popen(sPluginCommand);
-	if (tp.fp == NULL) {
-		printf("Failed to run command\n");
-		writeLog("Failed to run comman via tracked_popen().", 2, 0);
-		rc = -1;
-	}
-	else {
-		add_plugin_pid(tp.pid);
-		while (fgets(pluginReturnString, pluginmessage_size, tp.fp) != NULL) {
-			// VERBOSE  printf("%s", pluginReturnString);
-			// printf("DEBUG: %s\n", pluginReturnString);
-		}
-		rc = tracked_pclose(&tp);
-		if (rc == -1) {
-			snprintf(infostr, infostr_size, "[runPlugin] tracked_pclose failed with errno %d (%s)", errno, strerror(errno));
-			writeLog(trim(infostr), 1, 0);
-		}
-		remove_plugin_pid(tp.pid);
-	}
-	switch (update) {
-		case 0:
-			if (rc > 0)
-			{
-				if (rc == 256)
-					g_plugins[storeIndex]->output.retCode = 1;
-				else if (rc == 512)
-					g_plugins[storeIndex]->output.retCode = 2;
-				else
-					g_plugins[storeIndex]->output.retCode = rc;
-			}
-			else
-				g_plugins[storeIndex]->output.retCode = rc;
-			break;
-		case 1:
-			if (rc > 0) {
-				if (rc == 256)
-					printf("Depricated.\n");
-				else if (rc == 512)
-					printf("Depricated.\n");
-				else
-					printf("Depricated.\n");
-			}
-			else
-				printf("Depricated.\n");			
-			break;
-		default:
-			switch (rc) {
-				case 256:
-					g_plugins[storeIndex]->output.retCode = 1;
-					//update_outputs[storeIndex].retCode = 1;
-					break;
-				case 512:
-					g_plugins[storeIndex]->output.retCode = 1;
-                                        //update_outputs[storeIndex].retCode = 1;
-					break;
-				default:
-					g_plugins[storeIndex]->output.retCode = rc;
-                                        //update_outputs[storeIndex].retCode = rc;
-			}
-	}
-	//outout.retString size?
-	if (update > 0){ 
-		//update_outputs[storeIndex].retString = strdup(trim(pluginReturnString));
-	}
-	else {
-		if (pluginReturnString != NULL && g_plugins[storeIndex]->output.retString != NULL){
-			if (strlen(trim(pluginReturnString)) < pluginoutput_size) 
-				strncpy(g_plugins[storeIndex]->output.retString, trim(pluginReturnString), pluginoutput_size);
-			else {
-				pluginReturnString[pluginoutput_size] = '\0';
-				strncpy(g_plugins[storeIndex]->output.retString, trim(pluginReturnString), pluginoutput_size);
-			}
-		}
-		else
-			printf("WARNING: Want to write to variables that is freed. Is system closing?\n");
-	}
-	size_t dest_size = 20;
-        time_t tTime = time(NULL);
-        struct tm tm = *localtime(&tTime);
-        int len = snprintf(currTime, dest_size, "%04d-%02d-%02d %02d:%02d:%02d", tm.tm_year + 1900, tm.tm_mon +1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
-	if (len >= dest_size) {
-		writeLog("Possible truncation of timestamp while running plugin.", 1, 0);
-	}
-	if (update == 0) {
-		if (g_plugins[storeIndex]->output.prevRetCode != -1){
-                	if (prevRetCode != g_plugins[storeIndex]->output.retCode){
-				strcpy(g_plugins[storeIndex]->statusChanged, "1");
-				strcpy(g_plugins[storeIndex]->lastChangeTimestamp, currTime);
-				// Here something is wrong, it updates even if change is 0?
-			}
-			else {
-				strcpy(g_plugins[storeIndex]->statusChanged, "0");
-			}
-			if (enableTimeTuner) {
-				if (storeIndex == timeTunerMaster) {
-					timeTunerCounter++;
-					if (timeTunerCounter == timeTunerCycle) {
-						timeTunerCounter = 0;
-						// Get time diff
-						char oldTime[20];
-						struct tm time;
-						strcpy(oldTime, g_plugins[timeTunerMaster]->lastRunTimestamp);
-						strptime(oldTime, "%04d-%02d-%02d %02d:%02d:%02d", &time);
-						time_t ttOldTime = 0, ttCurTime = 0;
-						int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
-						if (sscanf(oldTime, "%04d-%02d-%02d %02d:%02d:%02d", &year, &month, &day, &hour, &minute, &second) == 6) {
-							struct tm breakdown = {0};
-							breakdown.tm_year = year + 1900;
-							breakdown.tm_mon = month - 1;
-       							breakdown.tm_mday = day;
-       							breakdown.tm_hour = hour;
-       							breakdown.tm_min = minute;
-							breakdown.tm_sec = second;
-
-							if ((ttOldTime = mktime(&breakdown)) == (time_t)-1) {
-          							fprintf(stderr, "Could not convert time input to time_t\n");
-       							}
-						}
-						if (sscanf(currTime, "%04d-%02d-%02d %02d:%02d:%02d", &year, &month, &day, &hour, &minute, &second) == 6) {
-                                                        struct tm breakdown = {0};
-                                                        breakdown.tm_year = year + 1900;
-                                                        breakdown.tm_mon = month - 1;
-                                                        breakdown.tm_mday = day;
-                                                        breakdown.tm_hour = hour;
-                                                        breakdown.tm_min = minute;
-                                                        breakdown.tm_sec = second;
-
-                                                        if ((ttCurTime = mktime(&breakdown)) == (time_t)-1) {
-                                                                fprintf(stderr, "Could not convert time input to time_t\n");
-                                                        }
-                                                }
-						int difference = ttCurTime - ttOldTime - (g_plugins[timeTunerMaster]->interval * 60);
-						// Apply time diff to all nextRuns :)
-						timeTune(difference);
-					}
-				}
-                        }
-                	strcpy(g_plugins[storeIndex]->lastRunTimestamp, currTime);
-                	time_t nextTime = t + (g_plugins[storeIndex]->interval * 60);
-                	struct tm tNextTime;
-                	memset(&tNextTime, '\0', sizeof(struct tm));
-                	localtime_r(&nextTime, &tNextTime);
-                	len = snprintf(g_plugins[storeIndex]->nextRunTimestamp, dest_size, "%04d-%02d-%02d %02d:%02d:%02d", tNextTime.tm_year + 1900, tNextTime.tm_mon +1, tNextTime.tm_mday, tNextTime.tm_hour, tNextTime.tm_min, tNextTime.tm_sec);
-			if (len >= dest_size) {
-				writeLog("Possible truncation of timestamp in 'runPlugin'.", 1, 0);
-			}
-			g_plugins[storeIndex]->nextRun = nextTime;
-                	g_plugins[storeIndex]->output.prevRetCode = g_plugins[storeIndex]->output.retCode;
-			if (timeScheduler) {
-				scheduler[0].timestamp = nextTime;
-			}
-		}
-		else {
-	        	g_plugins[storeIndex]->output.prevRetCode = 0; 
-		}
-	}
-	else {
-		// If update = 1 use update_outputs
-		// Will this be correct?
-		/*if (prevRetCode != update_outputs[storeIndex].retCode){
-                	strcpy(update_g_plugins[storeIndex].statusChanged, "1");
-                        strcpy(update_g_plugins[storeIndex].lastChangeTimestamp, currTime);
-                }
-                else {
-                	strcpy(update_g_plugins[storeIndex].statusChanged, "0");
-                }*/
-	}
-	ct = clock() -ct;
-	if (update == 0)
-		snprintf(infostr, infostr_size, "%s executed. Execution took %.0f milliseconds.\n", g_plugins[storeIndex]->name, (double)ct);
-	else
-		snprintf(infostr, infostr_size, "%s executed. Execution took %.0f milliseconds.\n", update_g_plugins[storeIndex].name, (double)ct);
-        writeLog(trim(infostr), 0, 0);
-	if (logPluginOutput == true) {
-		char* o_info;
-		int o_info_size = pluginmessage_size + 195; 
-		o_info = malloc((size_t)o_info_size * sizeof(char));
-		if (o_info == NULL) {
-			writeLog("Could not allocate memory for variable 'o_info'.", 2, 0);
-		}
-		if (update == 0)
-			snprintf(o_info, (size_t)o_info_size, "%s : %s", g_plugins[storeIndex]->name, pluginReturnString);
-		else
-			snprintf(o_info, (size_t)o_info_size, "%s : %s", update_g_plugins[storeIndex].name, pluginReturnString);
-		writeLog(trim(o_info), 0, 0);
-		free(o_info);
-		o_info = NULL;
-	}
-	if (pluginResultToFile) {
-		writePluginResultToFile(storeIndex, update);
-	}
-	if (enableKafkaExport) {
-		writeToKafkaTopic(storeIndex, update);
-	}
-}
-
-void runGardener() {
-	int rc = 0;
-
-	TrackedPopen tp = tracked_popen(gardenerScript);
-        if (tp.fp == NULL) {
-                printf("Failed to run gardener script\n");
-                writeLog("Failed to run gardener script.", 2, 0);
-		rc = -1;
-        }
-	else {
-		add_plugin_pid(tp.pid);
-        	while (fgets(gardenerRetString, gardenermessage_size, tp.fp) != NULL) {
-                	// VERBOSE  printf("%s", gardenerRetString);
-		}
-        	rc = tracked_pclose(&tp);
-		if (rc == -1) {
-			snprintf(infostr, infostr_size,
-                     		"[runPlugin] tracked_pclose failed: errno %d (%s)",
-                     		errno, strerror(errno));
-            		writeLog(trim(infostr), 1, 0);
-		}
-		remove_plugin_pid(tp.pid);
-        }
-	snprintf(infostr, infostr_size, "Gardener script executed with return code %i.", rc);
-        if (rc > 1) {
-		writeLog(trim(infostr), 2, 0);
-	}
-	else writeLog(trim(infostr), rc, 0);
-}
-
-void runClearDataCache() {
-	DIR *d = NULL;
-	struct dirent *dir;
-	d = opendir(dataDir);
-	if (d) {
-		while ((dir = readdir(d)) != NULL) {
-			if (dir->d_type == DT_REG) {
-				char buf[1024];
-				struct stat filestat;
-				sprintf(buf, "%s/%s", dataDir, dir->d_name);
-				stat(buf, &filestat);
-                                snprintf(infostr, infostr_size, "ClearDataCash checking file: %s", dir->d_name);
-                                writeLog(trim(infostr), 0, 0);
-				// Now check time 
-				time_t now = time(NULL);
-				// HERE Set current time to timestamp!!!
-				time_t ftime = filestat.st_ctime + dataCacheTimeFrame;
-				if (now > ftime) {
-                                        snprintf(infostr, infostr_size, "ClearDataCash remove file: %s", dir->d_name);
-                                        writeLog(trim(infostr), 0, 0);
-					remove(buf);
-				}
-			}
-		}
-		closedir(d);
-	}
-}
-
-void *pluginExeThread(void *data)
+static void runPluginCommand(int id, const char *command)
 {
-    int id = (int)(intptr_t)data;
-    pthread_mutex_lock(&mtx);
     PluginItem *item = getPluginItem((size_t)id);
-    if (item && item->active && !is_stopping) {
-        run_plugin(item);
-        if (timeScheduler) {
-            rescheduleChecks();
-            ++tspr;
-        }
+    if (!item)
+        return;
+    PluginAttempt attempt = almond_prepare_plugin_attempt(command, false);
+    almond_execute_plugin_attempt(&attempt);
+    record_plugin_attempt(item, &attempt, true);
+}
+
+
+static void runGardener(const char *command)
+{
+    char output[1024];
+    int result = almond_run_command(command, output, sizeof output);
+    char message[96];
+    snprintf(message, sizeof message, "Gardener script executed with return code %d.", result);
+    writeLog(message, result > 1 ? 2 : result, 0);
+}
+
+static void runClearDataCache(void)
+{
+    DIR *directory = opendir(dataDir);
+    if (!directory)
+        return;
+
+    int fd = dirfd(directory);
+    time_t now = time(NULL);
+    struct dirent *entry;
+    while (!almond_stop_requested() && (entry = readdir(directory)) != NULL) {
+        struct stat status;
+        if (fstatat(fd, entry->d_name, &status, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISREG(status.st_mode) && difftime(now, status.st_ctime) > dataCacheTimeFrame)
+            unlinkat(fd, entry->d_name, 0);
     }
-    threadIds[id] = 0;
+    closedir(directory);
+}
+
+typedef struct {
+    size_t count;
+    bool ordered;
+    int ids[MAX_PLUGINS];
+} PluginBatch;
+
+static void *pluginExeThread(void *data)
+{
+    PluginBatch *batch = data;
+    for (size_t i = 0; i < batch->count; ++i) {
+        int id = batch->ids[i];
+        pthread_mutex_lock(&mtx);
+        PluginItem *item = getPluginItem((size_t)id);
+        if (item && item->active && !almond_stop_requested()) {
+            PluginAttempt attempt = almond_prepare_plugin_attempt(item->command, true);
+            pthread_mutex_unlock(&mtx);
+            almond_execute_plugin_attempt(&attempt);
+            pthread_mutex_lock(&mtx);
+            if (!almond_stop_requested()) {
+                record_plugin_attempt(item, &attempt, true);
+                if (batch->ordered) {
+                    rescheduleChecks();
+                    ++tspr;
+                }
+            } else {
+                free(attempt.output);
+            }
+        }
+        threadIds[id] = 0;
+        pthread_mutex_unlock(&mtx);
+    }
+    free(batch);
+    pthread_mutex_lock(&mtx);
     --thread_counter;
-    if (--plugin_workers == 0)
-        pthread_cond_broadcast(&plugin_workers_idle);
+    --plugin_workers;
+    pthread_cond_broadcast(&plugin_workers_idle);
     pthread_mutex_unlock(&mtx);
     return NULL;
 }
 
-void* gardenerExeThread(void* data) {
- 	/*sigset_t sigset;
-        sigemptyset(&sigset);
-        sigaddset(&sigset, SIGCHLD);
-        pthread_sigmask(SIG_BLOCK, &sigset, NULL);*/
-	pthread_detach(pthread_self());
-	runGardener();
-	pthread_mutex_lock(&mtx);
-	thread_counter--;
-	pthread_mutex_unlock(&mtx);
-	pthread_exit(NULL);
+static void *gardenerExeThread(void *data)
+{
+    runGardener(data);
+    free(data);
+    pthread_mutex_lock(&mtx);
+    --thread_counter;
+    pthread_mutex_unlock(&mtx);
+    return NULL;
 }
 
-void* clearDataCacheThread(void* data) {
-	/*sigset_t sigset;
-        sigemptyset(&sigset);
-        sigaddset(&sigset, SIGCHLD);
-        pthread_sigmask(SIG_BLOCK, &sigset, NULL);*/
-	pthread_detach(pthread_self());
-	runClearDataCache();
-	pthread_mutex_lock(&mtx);
-	thread_counter--;
-	pthread_mutex_unlock(&mtx);
-	pthread_exit(NULL);
+static void *clearDataCacheThread(void *data)
+{
+    (void)data;
+    runClearDataCache();
+    pthread_mutex_lock(&mtx);
+    --thread_counter;
+    pthread_mutex_unlock(&mtx);
+    return NULL;
 }
 
 int countDeclarations(char *file_name)
@@ -6557,180 +4498,6 @@ int countDeclarations(char *file_name)
     return validate_plugin_declarations(file_name, &count) == 0 ? count : -1;
 }
 
-/*int loadPluginDeclarations(const char *configFile, int reload) {
-	FILE *fp = fopen(configFile, "r");
-    	if (!fp) {
-        	writeLog("Cannot open plugin g_plugins file", 2, 0);
-        	return -1;
-    	}
-
-    	char *line = NULL;
-    	size_t len = 0;
-    	ssize_t read;
-    	int count = 0;
-    	int lineno = 0;
-
-    	while ((read = getline(&line, &len, fp)) != -1) {
-        	lineno++;
-        	char *trimmed = trim_line(line);
-        	if (*trimmed == '\0' || *trimmed == '#')
-            		continue;  
-
-        	if (count >= MAX_DECLS) {
-            		writeLog("Too many g_plugins, skipping rest", LOG_LEVEL_WARN, 0);
-            		break;
-        	}
-
-        	if (parseLine(trimmed, &g_plugins[count], count, lineno)) {
-            		snprintf(infostr, sizeof(infostr),"Loaded declaration [%s] (id=%d)",g_plugins[count].name, count);
-            		writeLog(infostr, 0, 0);
-            		count++;
-        	}
-    	}
-
-    	free(line);
-    	fclose(fp);
-
-	return count;
-}*/
-
-/*int loadPluginDeclarations(const char *pluginDeclarationsFile, int reload) {
-    	int counter      = 0;
-    	int i, index     = 0;
-    	int ret          = 0;     // return code, 0 on success, <0 on error
-    	char *line       = NULL;
-    	char *linecopy   = NULL;
-    	size_t len       = 0;
-    	ssize_t read;
-    	FILE *fp         = NULL;
-
-    	fp = fopen(pluginDeclarationsFile, "r");
-    	if (!fp) {
-        	writeLog("Error opening plugin g_plugins file.", 2, 0);
-        	ret = -1;
-        	goto cleanup;
-    	}
-
-    	while ((read = getline(&line, &len, fp)) != -1) {
-        	index++;
-        	if (strchr(line, '#')) {
-            		// comment or empty → skip
-            		continue;
-        	}
-
-        	linecopy = strdup(line);
-        	if (!linecopy) {
-            		writeLog("Failed to duplicate line", 2, 0);
-            		ret = -2;
-            		goto cleanup;
-        	}
-
-        	{
-           		char *token      = NULL;
-            		char *name       = NULL;
-            		char *saveptr    = NULL;
-            		int   parsingErr = 0;
-
-            		for (i = 1; ; i++) {
-                		token = strtok_r(i == 1 ? linecopy : NULL, ";", &saveptr);
-                		if (!token) 
-                    			break;
-
-                		switch (i) {
-                  			case 1:
-                    				name = strtok(token, " ");
-                    				if (!name) {
-                        				parsingErr = 1;
-                        				break;
-                    				}
-                    				{
-                        				char *desc = strtok(NULL, "?");
-                        				if (!reload) {
-                            					free(g_plugins[counter].name);
-                            					g_plugins[counter].name = strdup(name);
-                            					free(g_plugins[counter].description);
-                            					g_plugins[counter].description = desc 
-                                					? strdup(desc) 
-                                					: NULL;
-                        				} else {
-                            					free(update_g_plugins[counter].name);
-                            					update_g_plugins[counter].name = strdup(name);
-                            					if (desc) {
-                                					free(update_g_plugins[counter].description);
-                                					update_g_plugins[counter].description = strdup(desc);
-                            					} else {
-                                					parsingErr = 1;
-                            					}
-                        				}
-                    				}
-                    				break;
-                  			case 2:
-                    				if (strlen(token) < 5) {
-                        				parsingErr = 1;
-                        				break;
-                    				}
-                    				if (!reload) {
-                        				free(g_plugins[counter].command);
-                        				g_plugins[counter].command = strdup(token);
-                    				} else {
-                        				free(update_g_plugins[counter].command);
-                        				update_g_plugins[counter].command = strdup(token);
-                    				}
-                    				break;
-                  			case 3:
-                    				if (!reload)
-                        				g_plugins[counter].active = atoi(token);
-                    				else
-                        				update_g_plugins[counter].active = atoi(token);
-                    				break;
-                  			case 4:
-                    				if (!reload) {
-                        				g_plugins[counter].interval = atoi(token);
-                        				g_plugins[counter].id = index - 1;
-                    				} else {
-                        				update_g_plugins[counter].interval = atoi(token);
-                        				update_g_plugins[counter].id = index - 1;
-                    				}
-                    				break;
-                  			default:
-                    				break;
-                		}
-
-                		if (parsingErr)
-                    			break;
-            		}  // end for‐token loop
-            		free(linecopy);
-            		linecopy = NULL;
-            		if (parsingErr) {
-                		continue;
-            		}
-        	}
-        	if (!reload) {
-            		g_plugins[counter].lastRunTimestamp[0]     = '\0';
-            		g_plugins[counter].nextRunTimestamp[0]    = '\0';
-            		g_plugins[counter].lastChangeTimestamp[0] = '\0';
-            		g_plugins[counter].statusChanged[0]       = '\0';
-        	} else {
-            		update_g_plugins[counter].lastRunTimestamp[0]     = '\0';
-            		update_g_plugins[counter].nextRunTimestamp[0]    = '\0';
-            		update_g_plugins[counter].lastChangeTimestamp[0] = '\0';
-            		update_g_plugins[counter].statusChanged[0]       = '\0';
-        	}
-        	snprintf(infostr, infostr_size,"Declaration with index %d is created.\n", counter);
-        	writeLog(trim(infostr), 0, 0);
-        	counter++;
-    	}
-
-	cleanup:
-    		if (linecopy) free(linecopy);
-    		if (line) free(line);
-    		if (fp) {
-        		fclose(fp);
-        		fp = NULL;
-    		}
-
-   	return (ret == 0 ? counter : ret);
-}*/
 
 void copyPluginItem(PluginItem *dest, const PluginItem *src, int mode) {
     if (!dest || !src) return;  // Defensive check
@@ -6794,11 +4561,6 @@ int plugin_output_set(PluginOutput *dest, const PluginOutput *src) {
         	return 0;
     	}
 
-    	//dest->retString = strdup(src->retString);
-    	/*if (!dest->retString) {
-        	writeLog("[plugin_output_set] strdup failed", 1, 0);
-        	return ENOMEM;
-    	}*/
 	len = strlen(src->retString);
 	dup = malloc(len +1);
 	if (!dup) {
@@ -6832,15 +4594,6 @@ int redeclarePluginDeclarations(int mode, int count)
     return result == 0 ? 0 : 2;
 }
 
-void checkRetVal(int val) {
-	if (val > 1) {
-		printf("Caught memory problem redeclaring plugin variables.\nQuiting...");
-                writeLog("Memory allocation error redeclaring plugins.", 2, 0);
-                writeLog("Check your configs if needed, then restart me.", 0, 0);
-                flushLog();
-                sig_handler(SIGSTOP);
-        }
-}
 
 int hardReloadPlugins(int count)
 {
@@ -6865,7 +4618,6 @@ int checkNewConfig(const char *file_name) {
 	char identifiers[150][256] = {0};
 	int identifierCount = 0;
 	int copies;
-	//char c;
 	int ch;	
 
         file = fopen(file_name, "r");
@@ -6895,10 +4647,6 @@ int checkNewConfig(const char *file_name) {
 		}
 	}
 	rewind(file);
-	/*for (c = getc(file); c != EOF; c = getc(file)){
-                if (c == '\n')
-                        count++;
-        }*/
 	while ((ch = fgetc(file)) != EOF) {
                 if (ch == '\n')
                         count++;
@@ -6909,49 +4657,6 @@ int checkNewConfig(const char *file_name) {
 }
 
 void initNewPlugin(int index) {
-	//char currTime[80];
-	/*char currTime[TIME_BUF_LEN];
-	snprintf(infostr, infostr_size, "Initiating new plugin: %s\n", update_g_plugins[index].name);
-	writeLog(trim(infostr), 0, 0);
-	printf("Initiating new plugin with id %d\n", index);
-	if (update_g_plugins[index].active == 1) {
-		snprintf(infostr, infostr_size, "%s is now active. Id %d\n", update_g_plugins[index].name, update_g_plugins[index].id-1);
-		writeLog(trim(infostr), 0, 0);
-		update_outputs[index].prevRetCode = -1;
-		//strcpy(update_g_plugins[index].statusChanged, "0");
-		snprintf(update_g_plugins[index].statusChanged, 2, "%s", "0");
-		//runPlugin(index, 1);
-		PluginItem *item = g_plugins[index];
-        	if (item && item->active) {
-            		run_plugin(item);
-        	}
-		if (timeScheduler)
-			rescheduleChecks();
-		size_t dest_size = 20;
-                time_t t = time(NULL);
-                struct tm tm = *localtime(&t);
-                int plen = snprintf(currTime, dest_size, "%04d-%02d-%02d %02d:%02d:%02d", tm.tm_year + 1900, tm.tm_mon +1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
-		if (plen >= dest_size) {
-			writeLog("Possible truncation of timestamp while init new plugin.", 1, 0);
-		}
-                strcpy(update_g_plugins[index].lastRunTimestamp, currTime);
-                strcpy(update_g_plugins[index].lastChangeTimestamp, currTime);
-                time_t nextTime = t + (update_g_plugins[index].interval *60);
-                struct tm tNextTime;
-                memset(&tNextTime, '\0', sizeof(struct tm));
-                localtime_r(&nextTime, &tNextTime);
-                int len = snprintf(update_g_plugins[index].nextRunTimestamp, dest_size, "%04d-%02d-%02d %02d:%02d:%02d", tNextTime.tm_year + 1900, tNextTime.tm_mon +1, tNextTime.tm_mday, tNextTime.tm_hour, tNextTime.tm_min, tNextTime.tm_sec);
-		if (len >= dest_size) {
-			writeLog("[initNewPlugin] possible truncation of timestamp.", 1, 0);
-		}
-                update_g_plugins[index].nextRun = nextTime;
-		usleep(500);
-	}
-	else
-        {
-        	snprintf(infostr, infostr_size, "%s is not active. Id: %d\n", update_g_plugins[index].name, update_g_plugins[index].id);
-        	writeLog(trim(infostr), 0, 0);
-        }*/
         flushLog();
 }
 
@@ -6974,27 +4679,25 @@ int initTimeScheduler(bool reinit)
 }
 
 void initScheduler(int numOfP, int msSleep, bool reinit) {
-	if (is_stopping)
+	if (almond_stop_requested())
 		return;
 	char currTime[TIME_BUF_LEN];
 	time_t nextTime;
-	float sleepTime = msSleep/1000;
-	if (reinit)
+		if (reinit)
                 writeLog("Reinitate scheduler to run checks att given intervals", 0, 0);
         else
                 logInfo("Initiating scheduler to run checks att given intervals.", 0, 0);
-	if (is_stopping)
+	if (almond_stop_requested())
 		return;
 	flushLog();
 	for (int i = 0; i < numOfP; i++)
 	{
-		if (is_stopping)
+		if (almond_stop_requested())
 			return;
 		if (g_plugins[i]->active == 1)
 		{
 			snprintf(infostr, infostr_size, "%s is active. Id %d\n", g_plugins[i]->name, g_plugins[i]->id);
 			writeLog(trim(infostr), 0, 0);
-			//outputs[i].prevRetCode = -1;
 			g_plugins[i]->output.prevRetCode = -1;
 			snprintf(g_plugins[i]->statusChanged, 2, "%s", "0");
                         
@@ -7002,9 +4705,8 @@ void initScheduler(int numOfP, int msSleep, bool reinit) {
         		if (item) {
             			run_plugin(item);
         		}
-			if (is_stopping)
+			if (almond_stop_requested())
 				return;
-			//runPlugin(i, 0);
 			size_t dest_size = 20;
 			time_t t = time(NULL);
   			struct tm tm = *localtime(&t);
@@ -7015,8 +4717,7 @@ void initScheduler(int numOfP, int msSleep, bool reinit) {
 			strcpy(g_plugins[i]->lastRunTimestamp, currTime);
 			strcpy(g_plugins[i]->lastChangeTimestamp, currTime);
 			if (quick_start) {
-				int add_time = (int)sleepTime;
-				int time_to_add = add_time * i+1;
+				time_t time_to_add = (time_t)((uint64_t)msSleep * i / 1000) + 1;
 				nextTime = t + (g_plugins[i]->interval * 60) + time_to_add;
 			}
 			else {
@@ -7031,7 +4732,7 @@ void initScheduler(int numOfP, int msSleep, bool reinit) {
 			}
 			g_plugins[i]->nextRun = nextTime;
 			if (!quick_start)
-				sleep(sleepTime);
+				almond_sleep_ms(msSleep);
 		}
 		else
 		{
@@ -7040,13 +4741,13 @@ void initScheduler(int numOfP, int msSleep, bool reinit) {
 		}
 		flushLog();
 	}
-	if (is_stopping)
+	if (almond_stop_requested())
 		return;
 	rescheduleChecks();
 	publish_plugin_results();
         tnextGardener = time(0) + gardenerInterval;	
 	tnextClearDataCache = time(0) + clearDataCacheInterval;
-	if (is_stopping)
+	if (almond_stop_requested())
 		return;
 	if (local_api && !reinit) {
 		if (use_ssl)
@@ -7064,7 +4765,7 @@ void initScheduler(int numOfP, int msSleep, bool reinit) {
 	}
 	if (runGardenerAtStart && !reinit) {
 		writeLog("Running gardener cleanup job", 0, 0);
-		runGardener();
+		runGardener(gardenerScript);
 	}
 	if (reinit)
                 writeLog("Scheduler reinitialized.", 0, 0);
@@ -7073,97 +4774,101 @@ void initScheduler(int numOfP, int msSleep, bool reinit) {
     	flushLog();
 }
 
-static void start_plugin_worker(int id, bool wait)
-{
-    pthread_t thread;
-    pthread_mutex_lock(&mtx);
-    PluginItem *item = getPluginItem((size_t)id);
-    if (!item || !item->active || threadIds[id] || is_stopping) {
-        pthread_mutex_unlock(&mtx);
-        return;
-    }
-    threadIds[id] = 1;
-    ++thread_counter;
-    ++plugin_workers;
-    int error = almond_thread_create(&thread, NULL, pluginExeThread, (void *)(intptr_t)id);
-    if (error) {
-        threadIds[id] = 0;
-        --thread_counter;
-        --plugin_workers;
-    }
-    pthread_mutex_unlock(&mtx);
-
-    if (error)
-        writeLog("Could not start plugin worker.", 2, 0);
-    else if (wait)
-        pthread_join(thread, NULL);
-    else
-        pthread_detach(thread);
-}
 
 void runPluginThreads(int loopVal)
 {
     (void)loopVal;
-    int due[MAX_PLUGINS];
-    size_t count = 0;
-    time_t now = time(NULL);
-
     pthread_mutex_lock(&mtx);
+    if (plugin_workers || almond_stop_requested()) {
+        pthread_mutex_unlock(&mtx);
+        return;
+    }
+
     bool ordered = timeScheduler && scheduler;
     if (ordered)
         rescheduleChecks();
+    time_t now = time(NULL);
+    PluginBatch *batch = NULL;
     for (int i = 0; i < g_plugin_count; ++i) {
         int id = ordered ? scheduler[i].id : i;
         PluginItem *item = g_plugins[id];
         if (ordered && item->nextRun > now)
             break;
-        if (item->active && !threadIds[id] && item->nextRun <= now)
-            due[count++] = id;
+        if (item->active && item->nextRun <= now) {
+            if (!batch) {
+                batch = calloc(1, sizeof *batch);
+                if (!batch) {
+                    pthread_mutex_unlock(&mtx);
+                    writeLog("Could not allocate plugin worker batch.", 2, 0);
+                    return;
+                }
+                batch->ordered = ordered;
+            }
+            threadIds[id] = 1;
+            batch->ids[batch->count++] = id;
+        }
+    }
+    if (!batch) {
+        pthread_mutex_unlock(&mtx);
+        return;
+    }
+
+    pthread_t thread;
+    ++thread_counter;
+    ++plugin_workers;
+    int error = almond_thread_create(&thread, NULL, pluginExeThread, batch);
+    if (error) {
+        for (size_t i = 0; i < batch->count; ++i)
+            threadIds[batch->ids[i]] = 0;
+        --thread_counter;
+        --plugin_workers;
+        free(batch);
     }
     pthread_mutex_unlock(&mtx);
-
-    for (size_t i = 0; i < count && !is_stopping; ++i)
-        start_plugin_worker(due[i], ordered);
+    if (error)
+        writeLog("Could not start plugin worker.", 2, 0);
+    else if (ordered)
+        pthread_join(thread, NULL);
+    else
+        pthread_detach(thread);
 }
 
-void executeGardener() {
-	pthread_t thread_id;
-	int rc;
-
-	rc = almond_thread_create(&thread_id, NULL, gardenerExeThread, "gardener 1");
-	if(rc) {
-		snprintf(infostr, infostr_size, "Error: return code from phtread_create is %d\n", rc);
-               	writeLog(trim(infostr), 2, 0);
-		return;
-        }
-	//pthread_setname_np(thread_id, "Gardener worker");
-
-	snprintf(infostr, infostr_size, "Created new thread (%lu) truncating metrics logs (gardener) \n", thread_id);
-        writeLog(trim(infostr), 0, 0);
-	pthread_mutex_lock(&mtx);
-	thread_counter++;
-	pthread_mutex_unlock(&mtx);
+static int start_maintenance_worker(void *(*routine)(void *), void *data, bool wait)
+{
+    pthread_t thread;
+    pthread_mutex_lock(&mtx);
+    if (almond_stop_requested()) {
+        pthread_mutex_unlock(&mtx);
+        return -1;
+    }
+    ++thread_counter;
+    int error = almond_thread_create(&thread, NULL, routine, data);
+    if (error)
+        --thread_counter;
+    pthread_mutex_unlock(&mtx);
+    if (error)
+        writeLog("Could not start daemon maintenance worker.", 2, 0);
+    else if (wait)
+        pthread_join(thread, NULL);
+    else
+        pthread_detach(thread);
+    return error ? -1 : 0;
 }
 
-void clearDataCache() {
-	pthread_t thread_id;
-	int rc;
+void executeGardener(void)
+{
+    char *command = strdup(gardenerScript);
+    if (!command) {
+        writeLog("Could not allocate gardener command.", 2, 0);
+        return;
+    }
+    if (start_maintenance_worker(gardenerExeThread, command, false) != 0)
+        free(command);
+}
 
-	rc = almond_thread_create(&thread_id, NULL, clearDataCacheThread, "clearDataCache 1");
-	      if(rc) {
-                snprintf(infostr, infostr_size, "Error: return code from phtread_create is %d\n", rc);
-                writeLog(trim(infostr), 2, 0);
-        }
-        else {
-		//pthread_setname_np(thread_id, "DataClearCache");
-
-                snprintf(infostr, infostr_size, "Created new thread (%lu) clearing old data files (clearDataCache) \n", thread_id);
-                writeLog(trim(infostr), 0, 0);
-		pthread_mutex_lock(&mtx);
-		thread_counter++;
-		pthread_mutex_unlock(&mtx);
-		pthread_join(thread_id, NULL);
-       }
+static void clearDataCache(void)
+{
+    start_maintenance_worker(clearDataCacheThread, NULL, true);
 }
 
 void apiReloadConfigSoft()
@@ -7174,9 +4879,13 @@ void apiReloadConfigSoft()
 
 static void run_heal_rechecks(void)
 {
-    for (unsigned int i = 0; i < 16 && !is_stopping; ++i) {
+    for (unsigned int i = 0; i < 16 && !almond_stop_requested(); ++i) {
         if (pthread_mutex_trylock(&mtx) != 0)
             return;
+        if (plugin_workers) {
+            pthread_mutex_unlock(&mtx);
+            return;
+        }
         int id;
         char *name;
         if (!heal_take_recheck(&id, &name)) {
@@ -7204,53 +4913,96 @@ static void run_heal_rechecks(void)
     }
 }
 
-void scheduleChecks(){
-	float sleepTime = schedulerSleep/1000;
-	int repeate_write = 0;
+static void push_exports_if_due(uint64_t *last_push)
+{
+    char url[1024] = {0};
+    char *json_path = NULL, *metrics_path = NULL, *tar_path = NULL;
+    char *hostname = NULL, *store = NULL, *excluded_metrics = NULL;
 
-	if (is_stopping)
-		return;
-	logInfo("Almond started succesfully. Ready to schedule checks.", 0, 0);
-	if (timeScheduler) {
-		writeLog("Start time based scheduler...", 0, 0);
-	}
-	else {
-		writeLog("Start classic scheduler timer...", 0, 0);
-		snprintf(infostr, infostr_size, "Sleep time is: %.3f\n", sleepTime);
-		writeLog(trim(infostr), 0, 0);
-	}
-	flushLog();
-	/* Do not begin another scheduler cycle after SIGINT/SIGTERM. */
-	while (!is_stopping) {
-		if (!timeScheduler)
-			writeLog("Check for command files.", 0, 0);
-		else {
-			if (repeate_write == 0) {
-				writeLog("Check for command files.", 0, 0);
-				repeate_write++;
-			}
-		}
-		if (is_stopping) break;
+    pthread_mutex_lock(&plugin_cycle_mutex);
+    uint64_t now = almond_monotonic_ms();
+    if (almond_stop_requested() || !(use_push || use_metrics_push || use_file_push) ||
+        now - *last_push < (uint64_t)push_interval * 1000) {
+        pthread_mutex_unlock(&plugin_cycle_mutex);
+        flushLog();
+        return;
+    }
+    build_push_url(url, sizeof url, push_url, push_port, "/receive");
+    if (url[0] && use_push && asprintf(&json_path, "%s/%s", dataDir, jsonFileName) < 0)
+        writeLog("Could not allocate the JSON push path.", 2, 0);
+    if (url[0] && use_metrics_push && asprintf(&metrics_path, "%s/%s", storeDir, metricsFileName) < 0)
+        writeLog("Could not allocate the metrics push path.", 2, 0);
+    if (url[0] && use_file_push) {
+        store = strdup(storeDir);
+        excluded_metrics = strdup(metricsFileName);
+        hostname = strdup(hostName);
+        if (!store || !excluded_metrics || !hostname ||
+            asprintf(&tar_path, "%s/store_files.tar.gz", dataDir) < 0)
+            writeLog("Could not allocate the store archive push paths.", 2, 0);
+    }
+    pthread_mutex_unlock(&plugin_cycle_mutex);
+
+    if (!url[0])
+        writeLog("Failed to build push URL.", 1, 0);
+    if (json_path && !almond_stop_requested()) {
+        int result = post_json_file_stream(url, json_path);
+        writeLog(result == 0 ? "Data pushed successfully." : "Failed to push data.", result == 0 ? 0 : 2, 0);
+    }
+    if (metrics_path && !almond_stop_requested()) {
+        int result = post_metrics_file_stream(url, metrics_path);
+        writeLog(result == 0 ? "Metrics pushed successfully." : "Failed to push metrics.", result == 0 ? 0 : 2, 0);
+    }
+    if (tar_path && !almond_stop_requested()) {
+        if (create_tar_archive(tar_path, store, excluded_metrics) != 0)
+            writeLog("Failed to create tar archive for store directory.", 2, 0);
+        else {
+            int result = post_file_stream(url, tar_path, hostname);
+            writeLog(result == 0 ? "Store files archive pushed successfully." :
+                                  "Failed to push store files archive.", result == 0 ? 0 : 2, 0);
+            if (unlink(tar_path) != 0)
+                writeLog("Failed to delete temporary tar file.", 1, 0);
+        }
+    }
+    free(json_path);
+    free(metrics_path);
+    free(tar_path);
+    free(hostname);
+    free(store);
+    free(excluded_metrics);
+    *last_push = almond_monotonic_ms();
+    flushLog();
+}
+
+void scheduleChecks(void)
+{
+    uint64_t last_push = almond_monotonic_ms();
+
+    if (almond_stop_requested())
+        return;
+    pthread_mutex_lock(&plugin_cycle_mutex);
+    logInfo("Almond started successfully. Ready to schedule checks.", 0, 0);
+    writeLog(timeScheduler ? "Start time based scheduler..." :
+                             "Start classic scheduler timer...", 0, 0);
+    flushLog();
+    pthread_mutex_unlock(&plugin_cycle_mutex);
+
+    while (!almond_stop_requested()) {
         pthread_mutex_lock(&plugin_cycle_mutex);
         pthread_mutex_lock(&mtx);
-        checkApiCmds();
+        if (!plugin_workers)
+            checkApiCmds();
         pthread_mutex_unlock(&mtx);
-        if (!is_stopping)
+        if (!almond_stop_requested())
             run_heal_rechecks();
-        if (!is_stopping && !external_scheduler)
+        if (!almond_stop_requested() && !external_scheduler)
             runPluginThreads(decCount);
+        int wait_ms = timeScheduler ? 1000 : schedulerSleep;
         pthread_mutex_unlock(&plugin_cycle_mutex);
-        if (is_stopping)
+        if (almond_stop_requested())
             break;
-		if (!timeScheduler) {
-			snprintf(infostr, infostr_size, "Sleeping for %.3f seconds.\n", sleepTime);
-                	writeLog(trim(infostr), 0, 0);
-			sleep(sleepTime);
-		}
-		else {
-			sleep(1);
-		}
-		if (is_stopping) break;
+        almond_sleep_ms(wait_ms);
+        if (almond_stop_requested())
+            break;
         pthread_mutex_lock(&plugin_cycle_mutex);
         bool published = false;
         if (checkPluginFileStat(pluginDeclarationFile, tPluginFile, 0)) {
@@ -7260,145 +5012,33 @@ void scheduleChecks(){
                 writeLog("Plugin reload failed. Keeping the current checks.", 1, 0);
         }
         pthread_mutex_lock(&mtx);
-        if (!is_stopping && (!timeScheduler || tspr > 0)) {
+        if (!almond_stop_requested() && (!timeScheduler || tspr > 0)) {
             tspr = 0;
-            repeate_write = 0;
             if (!published)
                 publish_plugin_results();
         }
         pthread_mutex_unlock(&mtx);
+        time_t now = time(NULL);
+        if (!almond_stop_requested() && enableGardener && now >= tnextGardener) {
+            executeGardener();
+            tnextGardener = now + gardenerInterval;
+        }
+        if (!almond_stop_requested() && enableClearDataCache && now >= tnextClearDataCache) {
+            clearDataCache();
+            tnextClearDataCache = now + clearDataCacheInterval;
+        }
         pthread_mutex_unlock(&plugin_cycle_mutex);
-		// Time to execute gardener?
-		if (enableGardener) {
-			time_t seconds = time(0);
-			if (seconds > tnextGardener) {
-				sleep(10);
-				executeGardener();
-				tnextGardener = seconds + gardenerInterval;
-				sleep(1);
-			}
-
-		}
-		if (enableClearDataCache) {
-			time_t seconds = time(0);
-			if (seconds > tnextClearDataCache) {
-                                writeLog("ClearDataCash is ready", 0, 0);
-				clearDataCache();
-				tnextClearDataCache = seconds + clearDataCacheInterval;
-				sleep(5);
-			}
-		}
-		if (use_push || use_metrics_push || use_file_push) {
-			push_interval_cnt++;
-			int sleep_push_interval = push_interval;
-			if (!timeScheduler)
-				sleep_push_interval = push_interval / sleepTime;
-			if (push_interval_cnt >= sleep_push_interval) {
-				char url[1024];
-				// Path added if future version would like such an extra param
-				const char *path = "/receive";
-				build_push_url(url, sizeof(url), push_url, push_port, path);
-				if (url[0] == '\0') {
-        				fprintf(stderr, "Failed to build URL\n");
-					writeLog("Failed to build push url.", 1, 0);
-    				}
-				else {
-					if (use_push) {
-						char json_path[filename_size];
-						snprintf(infostr, infostr_size, "Pushing data to url '%s'.", url);
-                                        	writeLog(trim(infostr), 0, 0);
-                                        	int written = snprintf(json_path, filename_size, "%s/%s", dataDir, jsonFileName);
-                                        	if (written < 0) {
-                                                	writeLog("Could not write to push json file", 2, 0);
-                                        	}
-                                        	if ((size_t)written >= filename_size) {
-                                                	writeLog("Push file name truncated. Name is too long.", 1, 0);
-                                        	}
-						if (post_json_file_stream(url, json_path) == 0) {
-							writeLog("Data pushed successfully.", 0, 0);
-    						} 
-						else {
-							writeLog("Failed to push data.", 2, 0);
-    						}
-						flushLog();
-					}
-					if (use_metrics_push) {
-						char metrics_path[storename_size];
-    						snprintf(infostr, infostr_size, "Pushing metrics to url '%s'.", url);
-                                                writeLog(trim(infostr), 0, 0);
-						int written = snprintf(metrics_path, storename_size, "%s/%s", storeDir, metricsFileName);
-						if (written < 0) {
-							writeLog("Could not write to push metrics file", 2, 0);
-						}
-						if ((size_t)written >= filename_size) {
-							writeLog("Push metrics file name truncated. Name is too long.", 1, 0);
-						}
-						if (post_metrics_file_stream(url, metrics_path) == 0) {
-							writeLog("Metrics pushed successfully.", 0, 0);
-						}
-						else {
-							writeLog("Failed to push metrics.", 2, 0);
-						}
-						flushLog(); 
-					}
-					if (use_file_push) {
-						snprintf(infostr, infostr_size, "Pushing store dir files to url '%s'.", url);
-    						writeLog(trim(infostr), 0, 0);
-
-    						char tar_path[filename_size];
-    						// Create archive path outside the storeDir to prevent recursion issues
-    						int written = snprintf(tar_path, filename_size, "%s/store_files.tar.gz", dataDir);
-    
-    						if (written < 0 || (size_t)written >= filename_size) {
-        						writeLog("Tar archive path is too long or invalid.", 2, 0);
-    						} else {
-        						//char cmd[filename_size * 2 + 128];
-
-        						// System call using GNU tar exclude flag
-        						// -C changes to storeDir so paths inside the archive remain relative
-        						//snprintf(cmd, sizeof(cmd),"tar -czf \"%s\" -C \"%s\" --exclude=\"%s\" .", tar_path, storeDir, metricsFileName);
-
-        						//int res = system(cmd);
-							int res = create_tar_archive(tar_path, storeDir, metricsFileName);
-        						if (res != 0) {
-            							writeLog("Failed to create tar archive for store dir.", 2, 0);
-        						} else {
-            							// Post the generated tar archive
-            							if (post_file_stream(url, tar_path) == 0) { // Adjust function name if needed
-                							writeLog("Store files archive pushed successfully.", 0, 0);
-            							} else {
-                							writeLog("Failed to push store files archive.", 2, 0);
-            							}
-
-            							// Clean up: delete the temporary archive file after push
-            							if (remove(tar_path) != 0) {
-                							writeLog("Failed to delete temporary tar file.", 1, 0);
-            							}
-        						}
-						}
-						flushLog();
-					}
-				}
-				push_interval_cnt = 0;
-			}
-		}
-		else	
-			flushLog();
-		if (truncateLog) {
-			if (trunc_time == 0) {
-				check_file_truncation();
-			}
-			// Check truncation only every 10th cycle
-			trunc_time++;
-			if (trunc_time >= 10) {
-				trunc_time = 0;
-			}
-		}
-		else {
-			//printf("TruncateLog not active.\n");
-		}
-
-	}
+        push_exports_if_due(&last_push);
+        pthread_mutex_lock(&plugin_cycle_mutex);
+        pthread_mutex_lock(&mtx);
+        if (!almond_stop_requested() && truncateLog) {
+            if (trunc_time == 0)
+                check_file_truncation();
+            trunc_time = (trunc_time + 1) % 10;
+        }
+        pthread_mutex_unlock(&mtx);
+        pthread_mutex_unlock(&plugin_cycle_mutex);
+    }
 }
 
 int isConstantsEnabled () {
@@ -7438,32 +5078,6 @@ void initialLogging() {
         writeLog("Starting almond (" VERSION ")...", 0, 1);
 }
 
-int closeFileHandler() {
-	closeLog();
-	return EXIT_FAILURE;
-}
-
-void setupSignalHandlers() {
-	struct sigaction sa;
-
-    	memset(&sa, 0, sizeof(sa));
-    	sa.sa_handler = sig_handler;
-    	if (sigaction(SIGINT, &sa, NULL) == -1) {
-        	logError("Failed to set SIGINT handler", 2, 1);
-		printf("Failed to set SIGTERM handler: %s", strerror(errno));
-		closeFileHandler();
-        	return;
-    	}
-
-   	memset(&sa, 0, sizeof(sa));
-    	sa.sa_handler = sig_handler;
-    	if (sigaction(SIGTERM, &sa, NULL) == -1) {
-        	logError("Failed to set SIGTERM handler", 2, 1);
-		printf("Failed to set SIGTERM handler: %s", strerror(errno));
-		closeFileHandler();
-        	return;
-    	}
-}
 
 int loadConfiguration() {
 	heal_set_reload_in_progress(true);
@@ -7514,65 +5128,14 @@ void initLoggerThread(void)
 
 int loadPlugins() {
 	decCount = countDeclarations(pluginDeclarationFile);
-        //threadIds = (unsigned short*)malloc((size_t)decCount * sizeof(unsigned short));
         for (int i = 0; i < decCount; i++) {
                 threadIds[i] = 0;
         }
-        /*g_plugins = (PluginItem *)malloc((size_t)sizeof(PluginItem) * decCount);
-        declaration_size = (size_t)decCount;
-        if (!g_plugins) {
-                perror ("Error allocating memory");
-                writeLog("Error allocating memory - PluginItem.", 2, 0);
-                abort();
-        }
-        printf("Declarations initiated.\n");
-        for (int i = 0; i < decCount; i++) {
-                g_plugins[i].name = malloc((size_t)pluginitemname_size + 1);
-                if (g_plugins[i].name == NULL) {
-                        logError("Failed to allocate g_plugins.", 2, 0);
-                        exit(2);
-                }
-                else
-                        g_plugins[i].name[0] = '\0';
-                g_plugins[i].description = malloc((size_t)pluginitemdesc_size + 1);
-                if (g_plugins[i].description == NULL){
-                        logError("Failed to allocate g_plugins.", 2, 0);
-                        exit(2);
-                }
-                else
-                        g_plugins[i].description[0] = '\0';
-                g_plugins[i].command = malloc((size_t)pluginitemcmd_size + 1);
-                if (g_plugins[i].command == NULL) {
-                        logError("Failed to allocate g_plugins.", 2, 0);
-                        exit(2);
-                }
-                else
-                        g_plugins[i].command[0] = '\0';
-        }*/
-	//init_plugins(pluginDeclarationFile, &declaration_size);
 	init_plugins();
         logInfo("Declarations read.", 0, 0);
-        /*outputs = malloc((size_t)sizeof(PluginOutput)*decCount);
-        if (!outputs){
-                perror("Error allocating memory");
-                writeLog("Error allocating memory - PluginOutput.", 2, 0);
-                abort();
-        }*/
         for (size_t i = 0; i < decCount; ++i) {
-    		//plugin_output_init(&outputs[i]);
 	}
-        /*for (int i = 0; i < decCount; i++) {
-                outputs[i].retString = malloc((size_t)pluginoutput_size);
-                if (outputs[i].retString == NULL) {
-                        logError("Failed to allocate outputs.", 2, 0);
-                        exit(2);
-                }
-                else
-                        outputs[i].retString[0] = '\0';
-        }*/
         output_size = (size_t)decCount;
-        //int pluginDeclarationResult = loadPluginDeclarations(pluginDeclarationFile, 0);
-	// This should be deprecated
 	int pluginDeclarationResult = 9;
         time_t dummy = time(NULL);
         checkPluginFileStat(pluginDeclarationFile, dummy, 1);
@@ -7582,7 +5145,6 @@ int loadPlugins() {
         else {
                 logInfo("Plugin g_plugins file loaded.", 0, 0);
         }
-	//printf("DEBUG: pluginDeclarationResult = %d\n", pluginDeclarationResult);
 	return 0;
 }
 
@@ -7599,32 +5161,8 @@ void apiReload() {
 	}
 }
 
-void* zombieReaper(void* arg) {
-	sigset_t set;
-    	sigemptyset(&set);
-    	sigaddset(&set, SIGCHLD);
-
-    	int sig;
-
-	while(!is_stopping) {
-		if (sigwait(&set, &sig) == 0 && sig == SIGCHLD) {
-			pid_t pid;
-			int status;
-			while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
-				if (is_plugin_pid(pid)) {
-					continue;
-				}
-				snprintf(infostr, infostr_size, "Reaper thread cleaned up orphan PID %d", pid);
-				writeLog(trim(infostr), 0, 0);
-			}
-		}
-	}
-	writeLog("Reaper thread exiting gracefully", 0, 0);
-	return NULL;
-}
 
 static int init_system(void) {
-	install_signals();
         initialLogging();
         int configResult = loadConfiguration();
         if (configResult == 2) {
@@ -7638,8 +5176,8 @@ static int init_system(void) {
                 printf("Configuration read.\n");
 
         if (strcmp(hostName, "None") == 0) {
-                char *tempHost = getHostName();
-                snprintf(hostName, hostname_size+1, "%s", tempHost);
+                char *tempHost = almond_hostname();
+                snprintf(hostName, hostname_size+1, "%s", tempHost ? tempHost : "unknown");
                 free(tempHost);
         }
         writeLog("Initiate logger thread.", 0, 1);
@@ -7730,13 +5268,13 @@ static int init_system(void) {
 		json_object_put(inventory_obj);
 		flushLog();
     	}
-        if (!is_stopping)
+        if (!almond_stop_requested())
                 initScheduler(decCount, initSleep, false);
         return 0;
 }
 
 static void run_check_loop(void) {
-    while (!is_stopping) {
+    while (!almond_stop_requested()) {
         scheduleChecks();
     }
 }
@@ -7753,7 +5291,6 @@ static void shutdown_system(void) {
                         writeLog("Normal program termination.", 0, 0);
                         break;
         }
-        heal_free();
         sig_exit_app();
 	alert_config_free(&alert_config);
 	if (threadIds) {
@@ -7763,58 +5300,23 @@ static void shutdown_system(void) {
 
 }
 
-int main(int argc, char* argv[]) {
-	almond_metrics_started();
-	#if defined(_BSD_SOURCE) || defined(_SVID_SOURCE)
-		#define HAS_BIRTHTIME 1
-	#else
-		#define HAS_BIRTHTIME 0
-	#endif
+int main(void)
+{
+    almond_metrics_started();
+    int error = almond_start_signal_waiter();
+    if (error) {
+        fprintf(stderr, "Cannot start shutdown signal waiter: %s\n", strerror(error));
+        return EXIT_FAILURE;
+    }
+    int result = init_system();
+    if (result != 0)
+        return result;
 
-	/* Do this before init_system() starts Kafka, API or plugin threads.
-	 * sigwait() (in a dedicated thread) is the sole receiver of SIGINT/SIGTERM,
-	 * so even Ctrl+C during startup cannot interrupt initScheduler(). */
-	sigset_t termination_signals;
-	sigemptyset(&termination_signals);
-	sigaddset(&termination_signals, SIGINT);
-	sigaddset(&termination_signals, SIGTERM);
-	int signal_rc = pthread_sigmask(SIG_BLOCK, &termination_signals, NULL);
-	if (signal_rc != 0) {
-		fprintf(stderr, "Cannot block shutdown signals: %s\n", strerror(signal_rc));
-		return EXIT_FAILURE;
-	}
-	signal_rc = almond_thread_create(&shutdown_signal_waiter, NULL,
-				   wait_for_shutdown_signal, NULL);
-	if (signal_rc != 0) {
-		fprintf(stderr, "Cannot start shutdown signal waiter: %s\n", strerror(signal_rc));
-		return EXIT_FAILURE;
-	}
-
-	int rc = init_system();
-	if (rc != 0) {
-		/* Startup failed. Do not enter the normal shutdown path with
-		 * incompletely initialized resources. Process exit stops the waiter. */
-		return rc;
-	}
-
-	/* Flag publication and signal recording use atomic operations, closing
-	 * the handoff race if SIGINT arrives at exactly this point. */
-	__atomic_store_n(&initialization_complete, 1, __ATOMIC_RELEASE);
-	if (__atomic_load_n(&shutdown_requested, __ATOMIC_ACQUIRE)) {
-		static const char notice[] = "Initialization complete; processing pending shutdown.\n";
-		/*write(STDERR_FILENO,
-		      "Initialization complete; processing pending shutdown.\n",
-		      sizeof("Initialization complete; processing pending shutdown.\n") - 1);*/
-		ssize_t written = write(STDERR_FILENO, notice, sizeof(notice) - 1);
-		(void) written;
-		is_stopping = 1;
-	}
-	run_check_loop();
-	/* If the waiter consumed a signal, it has no further work and must
-	 * finish before shutdown frees shared state. */
-	if (__atomic_load_n(&shutdown_signal_waiter_received, __ATOMIC_ACQUIRE))
-		pthread_join(shutdown_signal_waiter, NULL);
-	shutdown_system();
-
-   	return 0;
+    run_check_loop();
+    int received = almond_join_signal_waiter();
+    is_stopping = 1;
+    shutdown_reason = received == SIGINT ? SR_SIGINT :
+                      received == SIGTERM ? SR_SIGTERM : SR_NORMAL;
+    shutdown_system();
+    return EXIT_SUCCESS;
 }

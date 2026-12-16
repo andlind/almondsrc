@@ -91,6 +91,7 @@ extern bool enableCollector;
 extern char *client_message;
 extern char *almondCertificate;
 extern char *almondKey;
+extern char *almondClientCA;
 extern char *push_url;
 extern bool allowAllHosts;
 extern char *inventoryFileName;

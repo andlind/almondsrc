@@ -1,4 +1,4 @@
-AC_INIT([almond], [26.4.1], [andreas.lindell@almondmonitor.com])
+AC_INIT([almond], [26.4.2], [andreas.lindell@almondmonitor.com])
 AM_INIT_AUTOMAKE([-Wall foreign])
 AC_CONFIG_HEADERS([config.h])
 AC_PROG_CC
@@ -18,9 +18,6 @@ AC_DEFUN([ALMOND_CHECK_LIB], [
 
 CPPFLAGS="$CPPFLAGS -I/usr/include -I/usr/local/include"
 LDFLAGS="$LDFLAGS -L/usr/lib64 -L/usr/local/lib -L/usr/lib"
-
-AS_MKDIR_P(/etc/almond)
-AS_MKDIR_P(/opt/almond/data)
 
 # Select features before resolving static dependency metadata.
 AC_ARG_ENABLE([avro],
@@ -135,6 +132,24 @@ ALMOND_CHECK_LIB([jwt], [jwt_new], [
     AC_MSG_ERROR([libjwt link failed. Install its development files and, for static builds, all static dependencies; see config.log.])
 ])
 AC_SUBST(JWT_LIBS)
+
+# Core libraries. Header-only checks above do not catch a missing library until link time.
+ALMOND_CHECK_LIB([json-c], [json_object_new_object], [], [
+    AC_MSG_ERROR([json-c is required. Install its development files.])
+])
+ALMOND_CHECK_LIB([curl], [curl_easy_init], [], [
+    AC_MSG_ERROR([libcurl is required. Install its development files.])
+])
+ALMOND_CHECK_LIB([crypto], [EVP_PKEY_new], [], [
+    AC_MSG_ERROR([OpenSSL libcrypto is required. Install its development files.])
+])
+ALMOND_CHECK_LIB([ssl], [SSL_new], [], [
+    AC_MSG_ERROR([OpenSSL libssl is required. Install its development files.])
+])
+ALMOND_CHECK_LIB([z], [gzopen], [], [
+    AC_MSG_ERROR([zlib is required. Install its development files.])
+])
+
 # Checks for typedefs, structures, and compiler characteristics.
 AC_HEADER_STDBOOL
 AC_C_CONST

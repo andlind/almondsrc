@@ -3,7 +3,6 @@
 
 #define MAX_HOSTS 100
 
-//typedef void (*ConstantHandler)(void);
 
 typedef struct Constant {
 	int id;

@@ -16,6 +16,7 @@
 
 
 
+
 am__is_gnu_make = { \
   if test -z '$(MAKELEVEL)'; then \
     false; \
@@ -88,13 +89,15 @@ NORMAL_UNINSTALL = :
 PRE_UNINSTALL = :
 POST_UNINSTALL = :
 bin_PROGRAMS = almond$(EXEEXT)
-#am__append_1 = main_s.c api_s.c $(COMMON_SOURCES)
-am__append_2 = main.c api.c $(COMMON_SOURCES) mod_kafka.c
-am__append_3 = -I/usr/include/librdkafka
-am__append_4 = -lrdkafka
-#am__append_5 = main.c api.c  $(COMMON_SOURCES) mod_avro.c
-#am__append_6 = -I/usr/include/librdkafka -I/usr/include/avro -I/usr/include/libserdes
-#am__append_7 = -lserdes -lavro -lrdkafka
+am__append_1 = -fPIE
+am__append_2 = -pie
+am__append_3 = main.c api.c mod_nokafka.c $(COMMON_SOURCES)
+#am__append_4 = main.c api.c $(COMMON_SOURCES) mod_kafka.c
+#am__append_5 = -I/usr/include/librdkafka
+#am__append_6 = -lrdkafka
+#am__append_7 = main.c api.c  $(COMMON_SOURCES) mod_avro.c
+#am__append_8 = -I/usr/include/librdkafka -I/usr/include/avro -I/usr/include/libserdes
+#am__append_9 = -lserdes -lavro -lrdkafka
 subdir = .
 ACLOCAL_M4 = $(top_srcdir)/aclocal.m4
 am__aclocal_m4_deps = $(top_srcdir)/configure.ac
@@ -102,7 +105,7 @@ am__configure_deps = $(am__aclocal_m4_deps) $(CONFIGURE_DEPENDENCIES) \
 	$(ACLOCAL_M4)
 DIST_COMMON = $(srcdir)/Makefile.am $(top_srcdir)/configure \
 	$(am__configure_deps) $(dist_howrulibexec_SCRIPTS) \
-	$(am__DIST_COMMON)
+	$(noinst_HEADERS) $(am__DIST_COMMON)
 am__CONFIG_DISTCLEAN_FILES = config.status config.cache config.log \
  configure.lineno config.status.lineno
 mkinstalldirs = $(install_sh) -d
@@ -111,20 +114,25 @@ CONFIG_CLEAN_FILES =
 CONFIG_CLEAN_VPATH_FILES =
 am__installdirs = "$(DESTDIR)$(bindir)" "$(DESTDIR)$(howrulibexecdir)"
 PROGRAMS = $(bin_PROGRAMS)
-am__almond_SOURCES_DIST = main_s.c api_s.c plugins.c logger.c config.c \
+am__almond_SOURCES_DIST = main.c api.c mod_nokafka.c daemon_support.c \
+	daemon_support.h daemon_commands.c plugins.c logger.c config.c \
 	collect.c jwt_validate.c alerting.c heal.c \
 	prometheus_metrics.c api_server.c api_server.h \
-	api_request_state.h main.c api.c mod_kafka.c mod_avro.c
-am__objects_1 = almond-plugins.$(OBJEXT) almond-logger.$(OBJEXT) \
-	almond-config.$(OBJEXT) almond-collect.$(OBJEXT) \
-	almond-jwt_validate.$(OBJEXT) almond-alerting.$(OBJEXT) \
-	almond-heal.$(OBJEXT) almond-prometheus_metrics.$(OBJEXT) \
+	api_request_state.h mod_kafka.c mod_avro.c
+am__objects_1 = almond-daemon_support.$(OBJEXT) \
+	almond-daemon_commands.$(OBJEXT) almond-plugins.$(OBJEXT) \
+	almond-logger.$(OBJEXT) almond-config.$(OBJEXT) \
+	almond-collect.$(OBJEXT) almond-jwt_validate.$(OBJEXT) \
+	almond-alerting.$(OBJEXT) almond-heal.$(OBJEXT) \
+	almond-prometheus_metrics.$(OBJEXT) \
 	almond-api_server.$(OBJEXT)
-#am__objects_2 = almond-main_s.$(OBJEXT) \
-#	almond-api_s.$(OBJEXT) $(am__objects_1)
-am__objects_3 = almond-main.$(OBJEXT) \
-	almond-api.$(OBJEXT) $(am__objects_1) \
-	almond-mod_kafka.$(OBJEXT)
+am__objects_2 = almond-main.$(OBJEXT) \
+	almond-api.$(OBJEXT) \
+	almond-mod_nokafka.$(OBJEXT) \
+	$(am__objects_1)
+#am__objects_3 = almond-main.$(OBJEXT) \
+#	almond-api.$(OBJEXT) $(am__objects_1) \
+#	almond-mod_kafka.$(OBJEXT)
 #am__objects_4 = almond-main.$(OBJEXT) \
 #	almond-api.$(OBJEXT) $(am__objects_1) \
 #	almond-mod_avro.$(OBJEXT)
@@ -182,13 +190,15 @@ DEFAULT_INCLUDES = -I.
 depcomp = $(SHELL) $(top_srcdir)/depcomp
 am__maybe_remake_depfiles = depfiles
 am__depfiles_remade = ./$(DEPDIR)/almond-alerting.Po \
-	./$(DEPDIR)/almond-api.Po ./$(DEPDIR)/almond-api_s.Po \
-	./$(DEPDIR)/almond-api_server.Po ./$(DEPDIR)/almond-collect.Po \
-	./$(DEPDIR)/almond-config.Po ./$(DEPDIR)/almond-heal.Po \
-	./$(DEPDIR)/almond-jwt_validate.Po \
+	./$(DEPDIR)/almond-api.Po ./$(DEPDIR)/almond-api_server.Po \
+	./$(DEPDIR)/almond-collect.Po ./$(DEPDIR)/almond-config.Po \
+	./$(DEPDIR)/almond-daemon_commands.Po \
+	./$(DEPDIR)/almond-daemon_support.Po \
+	./$(DEPDIR)/almond-heal.Po ./$(DEPDIR)/almond-jwt_validate.Po \
 	./$(DEPDIR)/almond-logger.Po ./$(DEPDIR)/almond-main.Po \
-	./$(DEPDIR)/almond-main_s.Po ./$(DEPDIR)/almond-mod_avro.Po \
-	./$(DEPDIR)/almond-mod_kafka.Po ./$(DEPDIR)/almond-plugins.Po \
+	./$(DEPDIR)/almond-mod_avro.Po ./$(DEPDIR)/almond-mod_kafka.Po \
+	./$(DEPDIR)/almond-mod_nokafka.Po \
+	./$(DEPDIR)/almond-plugins.Po \
 	./$(DEPDIR)/almond-prometheus_metrics.Po
 am__mv = mv -f
 AM_V_lt = $(am__v_lt_$(V))
@@ -214,6 +224,7 @@ am__can_run_installinfo = \
     n|no|NO) false;; \
     *) (install-info --version) >/dev/null 2>&1;; \
   esac
+HEADERS = $(noinst_HEADERS)
 am__tagged_files = $(HEADERS) $(SOURCES) $(TAGS_FILES) $(LISP) \
 	config.h.in
 # Read a list of newline-separated strings from the standard input,
@@ -255,12 +266,12 @@ distuninstallcheck_listfiles = find . -type f -print
 am__distuninstallcheck_listfiles = $(distuninstallcheck_listfiles) \
   | sed 's|^\./|$(prefix)/|' | grep -v '$(infodir)/dir$$'
 distcleancheck_listfiles = find . -type f -print
-ACLOCAL = ${SHELL} /workspace/almond-26.4.1/missing aclocal-1.16
+ACLOCAL = ${SHELL} /workspace/almond-26.4.2/missing aclocal-1.16
 AMTAR = $${TAR-tar}
 AM_DEFAULT_VERBOSITY = 1
-AUTOCONF = ${SHELL} /workspace/almond-26.4.1/missing autoconf
-AUTOHEADER = ${SHELL} /workspace/almond-26.4.1/missing autoheader
-AUTOMAKE = ${SHELL} /workspace/almond-26.4.1/missing automake-1.16
+AUTOCONF = ${SHELL} /workspace/almond-26.4.2/missing autoconf
+AUTOHEADER = ${SHELL} /workspace/almond-26.4.2/missing autoheader
+AUTOMAKE = ${SHELL} /workspace/almond-26.4.2/missing automake-1.16
 AWK = gawk
 CC = gcc
 CCDEPMODE = depmode=gcc3
@@ -284,18 +295,18 @@ INSTALL_STRIP_PROGRAM = $(install_sh) -c -s
 JWT_LIBS = -ljwt
 LDFLAGS =  -L/usr/lib64 -L/usr/local/lib -L/usr/lib
 LIBOBJS = 
-LIBS = -lrdkafka 
+LIBS = -lz -lssl -lcrypto -lcurl -ljson-c 
 LTLIBOBJS = 
-MAKEINFO = ${SHELL} /workspace/almond-26.4.1/missing makeinfo
+MAKEINFO = ${SHELL} /workspace/almond-26.4.2/missing makeinfo
 MKDIR_P = /usr/bin/mkdir -p
 OBJEXT = o
 PACKAGE = almond
 PACKAGE_BUGREPORT = andreas.lindell@almondmonitor.com
 PACKAGE_NAME = almond
-PACKAGE_STRING = almond 26.4.1
+PACKAGE_STRING = almond 26.4.2
 PACKAGE_TARNAME = almond
 PACKAGE_URL = 
-PACKAGE_VERSION = 26.4.1
+PACKAGE_VERSION = 26.4.2
 PATH_SEPARATOR = :
 PKG_CONFIG = 
 SET_MAKE = 
@@ -304,11 +315,11 @@ STATIC_EXTRA_LIBS =
 STATIC_LIBS = 
 STATIC_PACKAGES = 
 STRIP = 
-VERSION = 26.4.1
-abs_builddir = /workspace/almond-26.4.1
-abs_srcdir = /workspace/almond-26.4.1
-abs_top_builddir = /workspace/almond-26.4.1
-abs_top_srcdir = /workspace/almond-26.4.1
+VERSION = 26.4.2
+abs_builddir = /workspace/almond-26.4.2
+abs_srcdir = /workspace/almond-26.4.2
+abs_top_builddir = /workspace/almond-26.4.2
+abs_top_srcdir = /workspace/almond-26.4.2
 ac_ct_CC = gcc
 am__include = include
 am__leading_dot = .
@@ -327,7 +338,7 @@ host_alias =
 htmldir = ${docdir}
 includedir = ${prefix}/include
 infodir = ${datarootdir}/info
-install_sh = ${SHELL} /workspace/almond-26.4.1/install-sh
+install_sh = ${SHELL} /workspace/almond-26.4.2/install-sh
 libdir = ${exec_prefix}/lib
 libexecdir = ${exec_prefix}/libexec
 localedir = ${datarootdir}/locale
@@ -349,22 +360,33 @@ top_build_prefix =
 top_builddir = .
 top_srcdir = .
 AUTOMAKE_OPTIONS = foreign
-almond_SOURCES = $(am__append_1) $(am__append_2) $(am__append_5)
-COMMON_SOURCES = plugins.c logger.c config.c collect.c jwt_validate.c alerting.c heal.c prometheus_metrics.c api_server.c api_server.h api_request_state.h
+almond_SOURCES = $(am__append_3) $(am__append_4) $(am__append_7)
+COMMON_SOURCES = daemon_support.c daemon_support.h daemon_commands.c plugins.c logger.c config.c collect.c jwt_validate.c alerting.c heal.c prometheus_metrics.c api_server.c api_server.h api_request_state.h
 AM_CPPFLAGS = -I/usr/include
 AM_LDFLAGS = -L/usr/lib64 -L/usr/local/lib -L/usr/lib
 
 # Default flags
-almond_CPPFLAGS = -I/usr/include/json_c $(am__append_3) \
-	$(am__append_6)
-almond_CFLAGS = -g -Wall -std=c99 -O0
-almond_LDFLAGS = -L/usr/lib/x86_64-linux-gnu -fstack-protector
+almond_CPPFLAGS = -I/usr/include/json_c $(am__append_5) \
+	$(am__append_8)
+almond_CFLAGS = -g -Wall -std=c99 -O2 -fstack-protector-strong \
+	-D_FORTIFY_SOURCE=2 -Wformat -Wformat-security $(am__append_1)
+almond_LDFLAGS = -L/usr/lib/x86_64-linux-gnu -fstack-protector-strong \
+	-Wl,-z,relro,-z,now $(am__append_2)
 almond_LDADD = -lpthread -ljson-c -lcurl -lssl \
 	-lcrypto -lz -lm $(JWT_LIBS) \
-	$(am__append_4) $(am__append_7)
+	$(am__append_6) $(am__append_9)
 # configure puts the complete static dependency closure in LIBS.
 # Automake appends LIBS after object files and LDADD.
-#almond_LDADD = $(am__append_4) $(am__append_7)
+#almond_LDADD = $(am__append_6) $(am__append_9)
+noinst_HEADERS = alerting.h api.h api_audit.h api_request_state.h api_server.h collect.h \
+	configuration.h constants.h daemon_support.h data.h heal.h jwt_validate.h kafkaapi.h \
+	logger.h logging.h main.h mod_avro.h mod_kafka.h plugins.h prometheus_metrics.h \
+	structures.h utils.h uthash.h version.h
+
+EXTRA_DIST = README main.c api.c mod_kafka.c mod_nokafka.c mod_avro.c test_parse_perfdata.c \
+	conf scripts plugins www musl howru start_almond.sh install_almond.sh gardener.py \
+	memalloc.alm plugin_status.avsc plugins_status.avsc
+
 howrulibexecdir = /opt/almond
 dist_howrulibexec_SCRIPTS = howru-init-secrets
 all: config.h
@@ -510,17 +532,18 @@ distclean-compile:
 
 include ./$(DEPDIR)/almond-alerting.Po # am--include-marker
 include ./$(DEPDIR)/almond-api.Po # am--include-marker
-include ./$(DEPDIR)/almond-api_s.Po # am--include-marker
 include ./$(DEPDIR)/almond-api_server.Po # am--include-marker
 include ./$(DEPDIR)/almond-collect.Po # am--include-marker
 include ./$(DEPDIR)/almond-config.Po # am--include-marker
+include ./$(DEPDIR)/almond-daemon_commands.Po # am--include-marker
+include ./$(DEPDIR)/almond-daemon_support.Po # am--include-marker
 include ./$(DEPDIR)/almond-heal.Po # am--include-marker
 include ./$(DEPDIR)/almond-jwt_validate.Po # am--include-marker
 include ./$(DEPDIR)/almond-logger.Po # am--include-marker
 include ./$(DEPDIR)/almond-main.Po # am--include-marker
-include ./$(DEPDIR)/almond-main_s.Po # am--include-marker
 include ./$(DEPDIR)/almond-mod_avro.Po # am--include-marker
 include ./$(DEPDIR)/almond-mod_kafka.Po # am--include-marker
+include ./$(DEPDIR)/almond-mod_nokafka.Po # am--include-marker
 include ./$(DEPDIR)/almond-plugins.Po # am--include-marker
 include ./$(DEPDIR)/almond-prometheus_metrics.Po # am--include-marker
 
@@ -544,33 +567,75 @@ am--depfiles: $(am__depfiles_remade)
 #	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) \
 #	$(AM_V_CC_no)$(COMPILE) -c -o $@ `$(CYGPATH_W) '$<'`
 
-almond-main_s.o: main_s.c
-	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-main_s.o -MD -MP -MF $(DEPDIR)/almond-main_s.Tpo -c -o almond-main_s.o `test -f 'main_s.c' || echo '$(srcdir)/'`main_s.c
-	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-main_s.Tpo $(DEPDIR)/almond-main_s.Po
-#	$(AM_V_CC)source='main_s.c' object='almond-main_s.o' libtool=no \
+almond-main.o: main.c
+	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-main.o -MD -MP -MF $(DEPDIR)/almond-main.Tpo -c -o almond-main.o `test -f 'main.c' || echo '$(srcdir)/'`main.c
+	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-main.Tpo $(DEPDIR)/almond-main.Po
+#	$(AM_V_CC)source='main.c' object='almond-main.o' libtool=no \
 #	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) \
-#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-main_s.o `test -f 'main_s.c' || echo '$(srcdir)/'`main_s.c
+#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-main.o `test -f 'main.c' || echo '$(srcdir)/'`main.c
 
-almond-main_s.obj: main_s.c
-	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-main_s.obj -MD -MP -MF $(DEPDIR)/almond-main_s.Tpo -c -o almond-main_s.obj `if test -f 'main_s.c'; then $(CYGPATH_W) 'main_s.c'; else $(CYGPATH_W) '$(srcdir)/main_s.c'; fi`
-	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-main_s.Tpo $(DEPDIR)/almond-main_s.Po
-#	$(AM_V_CC)source='main_s.c' object='almond-main_s.obj' libtool=no \
+almond-main.obj: main.c
+	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-main.obj -MD -MP -MF $(DEPDIR)/almond-main.Tpo -c -o almond-main.obj `if test -f 'main.c'; then $(CYGPATH_W) 'main.c'; else $(CYGPATH_W) '$(srcdir)/main.c'; fi`
+	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-main.Tpo $(DEPDIR)/almond-main.Po
+#	$(AM_V_CC)source='main.c' object='almond-main.obj' libtool=no \
 #	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) \
-#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-main_s.obj `if test -f 'main_s.c'; then $(CYGPATH_W) 'main_s.c'; else $(CYGPATH_W) '$(srcdir)/main_s.c'; fi`
+#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-main.obj `if test -f 'main.c'; then $(CYGPATH_W) 'main.c'; else $(CYGPATH_W) '$(srcdir)/main.c'; fi`
 
-almond-api_s.o: api_s.c
-	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-api_s.o -MD -MP -MF $(DEPDIR)/almond-api_s.Tpo -c -o almond-api_s.o `test -f 'api_s.c' || echo '$(srcdir)/'`api_s.c
-	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-api_s.Tpo $(DEPDIR)/almond-api_s.Po
-#	$(AM_V_CC)source='api_s.c' object='almond-api_s.o' libtool=no \
+almond-api.o: api.c
+	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-api.o -MD -MP -MF $(DEPDIR)/almond-api.Tpo -c -o almond-api.o `test -f 'api.c' || echo '$(srcdir)/'`api.c
+	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-api.Tpo $(DEPDIR)/almond-api.Po
+#	$(AM_V_CC)source='api.c' object='almond-api.o' libtool=no \
 #	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) \
-#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-api_s.o `test -f 'api_s.c' || echo '$(srcdir)/'`api_s.c
+#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-api.o `test -f 'api.c' || echo '$(srcdir)/'`api.c
 
-almond-api_s.obj: api_s.c
-	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-api_s.obj -MD -MP -MF $(DEPDIR)/almond-api_s.Tpo -c -o almond-api_s.obj `if test -f 'api_s.c'; then $(CYGPATH_W) 'api_s.c'; else $(CYGPATH_W) '$(srcdir)/api_s.c'; fi`
-	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-api_s.Tpo $(DEPDIR)/almond-api_s.Po
-#	$(AM_V_CC)source='api_s.c' object='almond-api_s.obj' libtool=no \
+almond-api.obj: api.c
+	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-api.obj -MD -MP -MF $(DEPDIR)/almond-api.Tpo -c -o almond-api.obj `if test -f 'api.c'; then $(CYGPATH_W) 'api.c'; else $(CYGPATH_W) '$(srcdir)/api.c'; fi`
+	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-api.Tpo $(DEPDIR)/almond-api.Po
+#	$(AM_V_CC)source='api.c' object='almond-api.obj' libtool=no \
 #	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) \
-#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-api_s.obj `if test -f 'api_s.c'; then $(CYGPATH_W) 'api_s.c'; else $(CYGPATH_W) '$(srcdir)/api_s.c'; fi`
+#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-api.obj `if test -f 'api.c'; then $(CYGPATH_W) 'api.c'; else $(CYGPATH_W) '$(srcdir)/api.c'; fi`
+
+almond-mod_nokafka.o: mod_nokafka.c
+	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-mod_nokafka.o -MD -MP -MF $(DEPDIR)/almond-mod_nokafka.Tpo -c -o almond-mod_nokafka.o `test -f 'mod_nokafka.c' || echo '$(srcdir)/'`mod_nokafka.c
+	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-mod_nokafka.Tpo $(DEPDIR)/almond-mod_nokafka.Po
+#	$(AM_V_CC)source='mod_nokafka.c' object='almond-mod_nokafka.o' libtool=no \
+#	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) \
+#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-mod_nokafka.o `test -f 'mod_nokafka.c' || echo '$(srcdir)/'`mod_nokafka.c
+
+almond-mod_nokafka.obj: mod_nokafka.c
+	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-mod_nokafka.obj -MD -MP -MF $(DEPDIR)/almond-mod_nokafka.Tpo -c -o almond-mod_nokafka.obj `if test -f 'mod_nokafka.c'; then $(CYGPATH_W) 'mod_nokafka.c'; else $(CYGPATH_W) '$(srcdir)/mod_nokafka.c'; fi`
+	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-mod_nokafka.Tpo $(DEPDIR)/almond-mod_nokafka.Po
+#	$(AM_V_CC)source='mod_nokafka.c' object='almond-mod_nokafka.obj' libtool=no \
+#	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) \
+#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-mod_nokafka.obj `if test -f 'mod_nokafka.c'; then $(CYGPATH_W) 'mod_nokafka.c'; else $(CYGPATH_W) '$(srcdir)/mod_nokafka.c'; fi`
+
+almond-daemon_support.o: daemon_support.c
+	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-daemon_support.o -MD -MP -MF $(DEPDIR)/almond-daemon_support.Tpo -c -o almond-daemon_support.o `test -f 'daemon_support.c' || echo '$(srcdir)/'`daemon_support.c
+	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-daemon_support.Tpo $(DEPDIR)/almond-daemon_support.Po
+#	$(AM_V_CC)source='daemon_support.c' object='almond-daemon_support.o' libtool=no \
+#	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) \
+#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-daemon_support.o `test -f 'daemon_support.c' || echo '$(srcdir)/'`daemon_support.c
+
+almond-daemon_support.obj: daemon_support.c
+	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-daemon_support.obj -MD -MP -MF $(DEPDIR)/almond-daemon_support.Tpo -c -o almond-daemon_support.obj `if test -f 'daemon_support.c'; then $(CYGPATH_W) 'daemon_support.c'; else $(CYGPATH_W) '$(srcdir)/daemon_support.c'; fi`
+	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-daemon_support.Tpo $(DEPDIR)/almond-daemon_support.Po
+#	$(AM_V_CC)source='daemon_support.c' object='almond-daemon_support.obj' libtool=no \
+#	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) \
+#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-daemon_support.obj `if test -f 'daemon_support.c'; then $(CYGPATH_W) 'daemon_support.c'; else $(CYGPATH_W) '$(srcdir)/daemon_support.c'; fi`
+
+almond-daemon_commands.o: daemon_commands.c
+	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-daemon_commands.o -MD -MP -MF $(DEPDIR)/almond-daemon_commands.Tpo -c -o almond-daemon_commands.o `test -f 'daemon_commands.c' || echo '$(srcdir)/'`daemon_commands.c
+	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-daemon_commands.Tpo $(DEPDIR)/almond-daemon_commands.Po
+#	$(AM_V_CC)source='daemon_commands.c' object='almond-daemon_commands.o' libtool=no \
+#	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) \
+#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-daemon_commands.o `test -f 'daemon_commands.c' || echo '$(srcdir)/'`daemon_commands.c
+
+almond-daemon_commands.obj: daemon_commands.c
+	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-daemon_commands.obj -MD -MP -MF $(DEPDIR)/almond-daemon_commands.Tpo -c -o almond-daemon_commands.obj `if test -f 'daemon_commands.c'; then $(CYGPATH_W) 'daemon_commands.c'; else $(CYGPATH_W) '$(srcdir)/daemon_commands.c'; fi`
+	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-daemon_commands.Tpo $(DEPDIR)/almond-daemon_commands.Po
+#	$(AM_V_CC)source='daemon_commands.c' object='almond-daemon_commands.obj' libtool=no \
+#	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) \
+#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-daemon_commands.obj `if test -f 'daemon_commands.c'; then $(CYGPATH_W) 'daemon_commands.c'; else $(CYGPATH_W) '$(srcdir)/daemon_commands.c'; fi`
 
 almond-plugins.o: plugins.c
 	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-plugins.o -MD -MP -MF $(DEPDIR)/almond-plugins.Tpo -c -o almond-plugins.o `test -f 'plugins.c' || echo '$(srcdir)/'`plugins.c
@@ -698,34 +763,6 @@ almond-api_server.obj: api_server.c
 #	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) \
 #	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-api_server.obj `if test -f 'api_server.c'; then $(CYGPATH_W) 'api_server.c'; else $(CYGPATH_W) '$(srcdir)/api_server.c'; fi`
 
-almond-main.o: main.c
-	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-main.o -MD -MP -MF $(DEPDIR)/almond-main.Tpo -c -o almond-main.o `test -f 'main.c' || echo '$(srcdir)/'`main.c
-	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-main.Tpo $(DEPDIR)/almond-main.Po
-#	$(AM_V_CC)source='main.c' object='almond-main.o' libtool=no \
-#	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) \
-#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-main.o `test -f 'main.c' || echo '$(srcdir)/'`main.c
-
-almond-main.obj: main.c
-	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-main.obj -MD -MP -MF $(DEPDIR)/almond-main.Tpo -c -o almond-main.obj `if test -f 'main.c'; then $(CYGPATH_W) 'main.c'; else $(CYGPATH_W) '$(srcdir)/main.c'; fi`
-	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-main.Tpo $(DEPDIR)/almond-main.Po
-#	$(AM_V_CC)source='main.c' object='almond-main.obj' libtool=no \
-#	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) \
-#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-main.obj `if test -f 'main.c'; then $(CYGPATH_W) 'main.c'; else $(CYGPATH_W) '$(srcdir)/main.c'; fi`
-
-almond-api.o: api.c
-	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-api.o -MD -MP -MF $(DEPDIR)/almond-api.Tpo -c -o almond-api.o `test -f 'api.c' || echo '$(srcdir)/'`api.c
-	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-api.Tpo $(DEPDIR)/almond-api.Po
-#	$(AM_V_CC)source='api.c' object='almond-api.o' libtool=no \
-#	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) \
-#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-api.o `test -f 'api.c' || echo '$(srcdir)/'`api.c
-
-almond-api.obj: api.c
-	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-api.obj -MD -MP -MF $(DEPDIR)/almond-api.Tpo -c -o almond-api.obj `if test -f 'api.c'; then $(CYGPATH_W) 'api.c'; else $(CYGPATH_W) '$(srcdir)/api.c'; fi`
-	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-api.Tpo $(DEPDIR)/almond-api.Po
-#	$(AM_V_CC)source='api.c' object='almond-api.obj' libtool=no \
-#	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) \
-#	$(AM_V_CC_no)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -c -o almond-api.obj `if test -f 'api.c'; then $(CYGPATH_W) 'api.c'; else $(CYGPATH_W) '$(srcdir)/api.c'; fi`
-
 almond-mod_kafka.o: mod_kafka.c
 	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(almond_CPPFLAGS) $(CPPFLAGS) $(almond_CFLAGS) $(CFLAGS) -MT almond-mod_kafka.o -MD -MP -MF $(DEPDIR)/almond-mod_kafka.Tpo -c -o almond-mod_kafka.o `test -f 'mod_kafka.c' || echo '$(srcdir)/'`mod_kafka.c
 	$(AM_V_at)$(am__mv) $(DEPDIR)/almond-mod_kafka.Tpo $(DEPDIR)/almond-mod_kafka.Po
@@ -848,6 +885,9 @@ distdir-am: $(DISTFILES)
 	    || exit 1; \
 	  fi; \
 	done
+	$(MAKE) $(AM_MAKEFLAGS) \
+	  top_distdir="$(top_distdir)" distdir="$(distdir)" \
+	  dist-hook
 	-test -n "$(am__skip_mode_fix)" \
 	|| find "$(distdir)" -type d ! -perm -755 \
 		-exec chmod u+rwx,go+rx {} \; -o \
@@ -987,7 +1027,7 @@ distcleancheck: distclean
 	       exit 1; } >&2
 check-am: all-am
 check: check-am
-all-am: Makefile $(PROGRAMS) $(SCRIPTS) config.h
+all-am: Makefile $(PROGRAMS) $(SCRIPTS) $(HEADERS) config.h
 installdirs:
 	for dir in "$(DESTDIR)$(bindir)" "$(DESTDIR)$(howrulibexecdir)"; do \
 	  test -z "$$dir" || $(MKDIR_P) "$$dir"; \
@@ -1030,17 +1070,18 @@ distclean: distclean-am
 	-rm -f $(am__CONFIG_DISTCLEAN_FILES)
 		-rm -f ./$(DEPDIR)/almond-alerting.Po
 	-rm -f ./$(DEPDIR)/almond-api.Po
-	-rm -f ./$(DEPDIR)/almond-api_s.Po
 	-rm -f ./$(DEPDIR)/almond-api_server.Po
 	-rm -f ./$(DEPDIR)/almond-collect.Po
 	-rm -f ./$(DEPDIR)/almond-config.Po
+	-rm -f ./$(DEPDIR)/almond-daemon_commands.Po
+	-rm -f ./$(DEPDIR)/almond-daemon_support.Po
 	-rm -f ./$(DEPDIR)/almond-heal.Po
 	-rm -f ./$(DEPDIR)/almond-jwt_validate.Po
 	-rm -f ./$(DEPDIR)/almond-logger.Po
 	-rm -f ./$(DEPDIR)/almond-main.Po
-	-rm -f ./$(DEPDIR)/almond-main_s.Po
 	-rm -f ./$(DEPDIR)/almond-mod_avro.Po
 	-rm -f ./$(DEPDIR)/almond-mod_kafka.Po
+	-rm -f ./$(DEPDIR)/almond-mod_nokafka.Po
 	-rm -f ./$(DEPDIR)/almond-plugins.Po
 	-rm -f ./$(DEPDIR)/almond-prometheus_metrics.Po
 	-rm -f Makefile
@@ -1093,17 +1134,18 @@ maintainer-clean: maintainer-clean-am
 	-rm -rf $(top_srcdir)/autom4te.cache
 		-rm -f ./$(DEPDIR)/almond-alerting.Po
 	-rm -f ./$(DEPDIR)/almond-api.Po
-	-rm -f ./$(DEPDIR)/almond-api_s.Po
 	-rm -f ./$(DEPDIR)/almond-api_server.Po
 	-rm -f ./$(DEPDIR)/almond-collect.Po
 	-rm -f ./$(DEPDIR)/almond-config.Po
+	-rm -f ./$(DEPDIR)/almond-daemon_commands.Po
+	-rm -f ./$(DEPDIR)/almond-daemon_support.Po
 	-rm -f ./$(DEPDIR)/almond-heal.Po
 	-rm -f ./$(DEPDIR)/almond-jwt_validate.Po
 	-rm -f ./$(DEPDIR)/almond-logger.Po
 	-rm -f ./$(DEPDIR)/almond-main.Po
-	-rm -f ./$(DEPDIR)/almond-main_s.Po
 	-rm -f ./$(DEPDIR)/almond-mod_avro.Po
 	-rm -f ./$(DEPDIR)/almond-mod_kafka.Po
+	-rm -f ./$(DEPDIR)/almond-mod_nokafka.Po
 	-rm -f ./$(DEPDIR)/almond-plugins.Po
 	-rm -f ./$(DEPDIR)/almond-prometheus_metrics.Po
 	-rm -f Makefile
@@ -1128,8 +1170,8 @@ uninstall-am: uninstall-binPROGRAMS uninstall-dist_howrulibexecSCRIPTS
 .PHONY: CTAGS GTAGS TAGS all all-am am--depfiles am--refresh check \
 	check-am clean clean-binPROGRAMS clean-cscope clean-generic \
 	cscope cscopelist-am ctags ctags-am dist dist-all dist-bzip2 \
-	dist-gzip dist-lzip dist-shar dist-tarZ dist-xz dist-zip \
-	dist-zstd distcheck distclean distclean-compile \
+	dist-gzip dist-hook dist-lzip dist-shar dist-tarZ dist-xz \
+	dist-zip dist-zstd distcheck distclean distclean-compile \
 	distclean-generic distclean-hdr distclean-tags distcleancheck \
 	distdir distuninstallcheck dvi dvi-am html html-am info \
 	info-am install install-am install-binPROGRAMS install-data \
@@ -1145,6 +1187,11 @@ uninstall-am: uninstall-binPROGRAMS uninstall-dist_howrulibexecSCRIPTS
 
 .PRECIOUS: Makefile
 
+
+# Identity provider credentials stay on the machine that owns them.
+dist-hook:
+	rm -f $(distdir)/www/api/.env
+	find $(distdir) -name __pycache__ -type d -prune -exec rm -rf {} +
 
 install-exec-hook:
 	@if test -z "$(DESTDIR)"; then \

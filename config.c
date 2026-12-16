@@ -251,6 +251,7 @@ void process_slack_alerts(ConfVal value) { set_bool(&send_alerts_to_slack, value
 
 void process_almond_certificate(ConfVal value) { set_string(&almondCertificate, value.strval); }
 void process_almond_key(ConfVal value) { set_string(&almondKey, value.strval); }
+void process_almond_client_ca(ConfVal value) { set_string(&almondClientCA, value.strval); }
 void process_iam_aud(ConfVal value) { set_string(&iam_aud, value.strval); }
 void process_iam_issuer(ConfVal value) { set_string(&iam_issuer, value.strval); }
 void process_iam_public_key_file(ConfVal value) { set_string(&iam_public_key_file, value.strval); }
@@ -398,9 +399,10 @@ static bool restart_setting(const ConfigLine *line)
             return true;
         changed = (port ? port : ALMOND_API_PORT) != local_port;
     } else if (process == process_almond_certificate || process == process_almond_key ||
-               process == process_iam_public_key_file) {
+               process == process_almond_client_ca || process == process_iam_public_key_file) {
         const char *current = process == process_almond_certificate ? almondCertificate :
-            process == process_almond_key ? almondKey : iam_public_key_file;
+            process == process_almond_key ? almondKey :
+            process == process_almond_client_ca ? almondClientCA : iam_public_key_file;
         const char *requested = value.strval;
         if (strcmp(requested, "None") == 0)
             requested = "";
@@ -455,9 +457,18 @@ static int read_config_lines(FILE *file, const ConfigEntry *entries, size_t coun
             break;
         }
         *separator++ = '\0';
-        const ConfigEntry *entry = find_entry(entries, count, trim_space(key));
-        if (!entry)
+        key = trim_space(key);
+        const ConfigEntry *entry = find_entry(entries, count, key);
+        if (!entry) {
+            /* api.* and data.yamlFile belong to the web application. */
+            if ((strncmp(key, "almond.", 7) == 0 || strncmp(key, "scheduler.", 10) == 0 ||
+                 strncmp(key, "collector.", 10) == 0) && strcmp(key, "scheduler.confFile") != 0) {
+                char message[160];
+                snprintf(message, sizeof message, "Ignoring unknown setting '%.80s' on almond.conf line %zu.", key, number);
+                writeLog(message, LOG_WARNING, 1);
+            }
             continue;
+        }
 
         char *text = trim_space(separator);
         size_t bytes = strlen(text) + 1;

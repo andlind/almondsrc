@@ -1,12 +1,15 @@
 #ifndef ALMOND_API_REQUEST_STATE_H
 #define ALMOND_API_REQUEST_STATE_H
 
+#include <stdbool.h>
+
 struct AlmondApiCommandState {
     int action;
     int has_arguments;
     char *arguments;
     char *monitor_values;
     char *response;
+    bool prometheus_response;
 };
 
 /* The serialized dispatcher binds its existing handlers to a single request. */

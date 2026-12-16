@@ -19,6 +19,7 @@
 #include "data.h"
 #include "logger.h"
 #include "main.h"
+#include "daemon_support.h"
 #include "api_request_state.h"
 #include "plugins.h"
 #include "prometheus_metrics.h"
@@ -103,10 +104,11 @@ static bool json_output(json_object *object, const char *key, const char *output
         json_field(object, key, json_object_new_string_len(text, (int)length));
 }
 
-static void set_response(char *response)
+static void set_response(char *response, bool prometheus)
 {
     free(socket_message);
     socket_message = response;
+    almond_api_command_state->prometheus_response = prometheus;
 }
 
 static void reply_json(json_object *object)
@@ -116,13 +118,13 @@ static void reply_json(json_object *object)
         char *response;
         if (text && asprintf(&response, "%s\n", text) >= 0) {
             json_object_put(object);
-            set_response(response);
+            set_response(response, false);
             return;
         }
         json_object_put(object);
     }
     writeLog("Failed to build API response.", 2, 0);
-    set_response(NULL);
+    set_response(NULL, false);
     constructSocketMessage("almond", "Failed to prepare API response");
 }
 
@@ -241,36 +243,7 @@ static bool capture_plugin_output(const char *command, PluginOutput *output)
     if (!buffer)
         return false;
 
-    TrackedPopen process = tracked_popen(command);
-    if (!process.fp) {
-        writeLog("Failed to start API plugin.", 2, 0);
-        free(buffer);
-        return false;
-    }
-
-    add_plugin_pid(process.pid);
-    size_t length = 0;
-    bool end_of_line = false;
-    int ch;
-    while ((ch = fgetc(process.fp)) != EOF) {
-        if (end_of_line)
-            length = 0;
-        end_of_line = ch == '\n';
-        if (!end_of_line && length < capacity - 1)
-            buffer[length++] = (char)ch;
-    }
-    bool read_error = ferror(process.fp);
-    int status = tracked_pclose(&process);
-    remove_plugin_pid(process.pid);
-    if (read_error || status < 0) {
-        writeLog("Failed to read or collect API plugin result.", 2, 0);
-        free(buffer);
-        return false;
-    }
-
-    while (length > 0 && isspace((unsigned char)buffer[length - 1]))
-        --length;
-    buffer[length] = '\0';
+    int status = almond_run_command(command, buffer, capacity);
     output->retString = buffer;
     output->retCode = status;
     return true;
@@ -473,7 +446,11 @@ static void api_monitor(int id, bool hard, bool value_only)
     bool captured = false;
     if (hard) {
         command = plugin_command(item, NULL);
+        /* Hard checks are serialized with the scheduler, so the plugin list stays valid
+         * while mtx is released to let readers proceed during the run. */
+        pthread_mutex_unlock(&mtx);
         captured = capture_plugin_output(command, &output);
+        pthread_mutex_lock(&mtx);
     }
 
     json_object *response;
@@ -633,9 +610,9 @@ void apiDryRun(int id)
 
     char *name = api_plugin_name(item);
     char *command = name ? plugin_command(item, NULL) : NULL;
+    pthread_mutex_unlock(&mtx);
     PluginOutput output = {0};
     bool captured = capture_plugin_output(command, &output);
-    pthread_mutex_unlock(&mtx);
 
     json_object *response = json_object_new_object();
     if (!name || !json_text(response, "dryExecutePlugin", name) ||
@@ -661,8 +638,9 @@ static void api_run(int id, int flags, bool read_result)
 
     char *name = api_plugin_name(item);
     json_object *response = NULL;
+    bool queue_failed = false;
     if (name && (read_result || flags == API_FLAGS_VERBOSE)) {
-        run_plugin(item);
+        run_plugin_releasing_lock(item);
         reschedule_plugin(item);
         if (read_result) {
             response = execution_response(item, name, &item->output, flags, false,
@@ -680,7 +658,11 @@ static void api_run(int id, int flags, bool read_result)
         if (json_text(response, "executePlugin", name)) {
             char plugin_id[32];
             snprintf(plugin_id, sizeof plugin_id, "%d", id);
-            setApiCmdFile("execute", plugin_id);
+            if (setApiCmdFile("execute", plugin_id) != 0) {
+                json_object_put(response);
+                response = NULL;
+                queue_failed = true;
+            }
         } else {
             json_object_put(response);
             response = NULL;
@@ -688,7 +670,10 @@ static void api_run(int id, int flags, bool read_result)
     }
     pthread_mutex_unlock(&mtx);
     free(name);
-    reply_json(response);
+    if (queue_failed)
+        reply_text("return", "Error: Could not queue API command.");
+    else
+        reply_json(response);
 }
 
 void apiRunPlugin(int id, int flags)
@@ -701,10 +686,27 @@ void apiRunAndRead(int id, int flags)
     api_run(id, flags, true);
 }
 
+/* Plugin commands run through sh -c, so arguments must not contain shell operators. */
+static bool safe_plugin_args(const char *args)
+{
+    for (const unsigned char *p = (const unsigned char *)args; *p; ++p) {
+        if ((*p < 32 && *p != '\t') || *p == 127 || strchr(";&|<>$`\\()", *p))
+            return false;
+    }
+    return true;
+}
+
 void runPluginArgs(int id, int flags, int action)
 {
     char *args = api_args;
     api_args = NULL;
+
+    if (args && !safe_plugin_args(args)) {
+        free(args);
+        writeLog("Rejected plugin arguments containing shell control characters.", 1, 0);
+        reply_text("return", "Error: Plugin arguments contain unsupported characters.");
+        return;
+    }
 
     pthread_mutex_lock(&mtx);
     PluginItem *item = api_plugin(id);
@@ -719,7 +721,10 @@ void runPluginArgs(int id, int flags, int action)
     char *command = name && args ? plugin_command(item, args) : NULL;
     PluginOutput output = {0};
     json_object *response = NULL;
-    if (capture_plugin_output(command, &output)) {
+    pthread_mutex_unlock(&mtx);
+    bool captured = capture_plugin_output(command, &output);
+    pthread_mutex_lock(&mtx);
+    if (captured) {
         time_t now = time(NULL);
         bool dry_run = action == API_DRY_RUN;
         if (dry_run) {
@@ -750,7 +755,10 @@ void runPluginArgs(int id, int flags, int action)
 void apiGetMetrics(void)
 {
     char *path;
-    if (asprintf(&path, "%s/%s", storeDir, metricsFileName) < 0) {
+    pthread_mutex_lock(&mtx);
+    int written = asprintf(&path, "%s/%s", storeDir, metricsFileName);
+    pthread_mutex_unlock(&mtx);
+    if (written < 0) {
         reply_text("return_info", "Could not read metrics file. No results found.");
         return;
     }
@@ -801,6 +809,8 @@ static void reply_number_as_text(const char *key, intmax_t value)
 
 void apiGetVars(int variable)
 {
+    /* Settings can be replaced by the scheduler while an API read is served. */
+    pthread_mutex_lock(&mtx);
     switch (variable) {
 #if !defined(USE_MINIMAL) && !defined(ALMOND_API_MINIMAL_BUILD)
         case 1:
@@ -830,6 +840,7 @@ void apiGetVars(int variable)
         case 14: reply_number_as_text("pushinterval", push_interval); break;
         default: reply_text("getvar", "No matching object found");
     }
+    pthread_mutex_unlock(&mtx);
 }
 
 void apiShowStatus(bool showAsMetrics)
@@ -842,7 +853,7 @@ void apiShowStatus(bool showAsMetrics)
     char *response = writePrometheusMetrics(status);
     json_object_put(status);
     if (response)
-        set_response(response);
+        set_response(response, true);
     else
         reply_text("almond", "Error: Failed to create status response");
 }
@@ -917,42 +928,11 @@ void apiReadFile(char *file_name, int type)
     }
 
     if (response)
-        set_response(response);
+        set_response(response, type == 2);
     else
         reply_text("return_info", type == 2
                    ? "Could not read metrics file. No results found."
                    : "Could not read almond file. No results found.");
-}
-
-void createUpdateFile(PluginItem *item, char name[3]) {
-    FILE *fp;
-    char filename[30];
-	/* build the full filename and verify it fits into the buffer */
-	int written = snprintf(filename, sizeof(filename), "/opt/almond/api_cmd/%s.udf", name);
-	if (written < 0 || (size_t)written >= sizeof(filename)) {
-		writeLog("Could not create update file path.", 1, 0);
-		return;
-	}
-
-	fp = fopen(filename, "w");
-    if (!fp) {
-        fprintf(stderr, "Failed to open %s: %s\n", filename, strerror(errno));
-        return;
-    }
-
-    /* write the fields */
-    fprintf(fp, "item_id\t%d\n", item->id);
-    fprintf(fp, "item_name\t%s\n", item->name);
-    fprintf(fp, "item_lastruntimestamp\t%s\n", item->lastRunTimestamp);
-    fprintf(fp, "item_nextruntimestamp\t%s\n", item->nextRunTimestamp);
-    fprintf(fp, "item_lastchangetimestamp\t%s\n", item->lastChangeTimestamp);
-    fprintf(fp, "item_statuschanged\t%s\n", item->statusChanged);
-    fprintf(fp, "item_nextrun\t%ld\n", (long)item->nextRun);
-    /* now use the embedded output */
-    fprintf(fp, "output_retcode\t%d\n",  item->output.retCode);
-    fprintf(fp, "output_retstring\t%s\n", item->output.retString ? item->output.retString : "");
-
-    fclose(fp);
 }
 
 char *createRunArgsStr(int id, const char *command)
